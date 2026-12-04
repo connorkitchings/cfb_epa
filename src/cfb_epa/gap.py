@@ -29,23 +29,33 @@ Design choices (documented once, here):
   share in cells with no NFL plays is reported as ``cfb_uncovered_share``.
   The delta CI bootstraps the CFB side by game and holds the NFL side (and the
   cell weights) fixed: NFL sampling error is not in the interval.
-- **CFBD** exposes only ``ppa``. Empirical EPA is EP(after) - EP(before) with
-  bucket EP from the same population and era, where EP(after) is:
+- **CFBD** exposes only ``ppa``. The comparison reads ``ppa_api`` (the current
+  API version for every season), so both eras share one PPA version; the
+  older capture ``ppa_r2_capture`` is only summarised next to it. Empirical
+  EPA is EP(after) - EP(before) with bucket EP from the same population and
+  era, where EP(after) is:
   the play's own ``next_score_points`` on a scoring-event row (see
   ``scoring_event``; labels count a TD as 7, so no kickoff term),
   otherwise EP of the next valid-state play in the same game and half by
   ``play_seq`` (non-state rows, such as kickoffs, timeouts and rows without a
   valid down/distance/yard line, are skipped),
   negated when that play's offense differs (change of possession), and 0 when
-  the half has no later valid-state play. ``ppa`` is never filled: rows with
-  null ``ppa`` (or null EPA) are dropped. The delta is the paired per-play
-  difference EPA - ppa, bootstrapped by game.
+  the half has no later valid-state play. ``ppa_api`` is never filled: rows with
+  null ``ppa_api`` (or null EPA) are dropped. The delta is the paired per-play
+  difference EPA - ppa_api, bootstrapped by game.
 - **cfbfastR** ``id`` has the CFBD play id format (game_id + 9-digit ESPN
   suffix), so plays join on (game_id, id). With a join rate of at least
   ``MIN_JOIN_RATE`` the delta is the paired per-play difference
   next_score_points - EP_start on joined plays; otherwise cfbfastR plays in the
   population's games are bucketed by their own state columns and compared
   against the full CFB bucket EP (cfbfastR held fixed).
+- **Sensitivities.** Team strength: a game's closing spread is the median
+  ``spread`` across providers; the 1st-and-10 CFB-vs-NFL delta is recomputed
+  on CFB games within a |spread| limit (games without a spread dropped),
+  optionally against NFL games within the same |``spread_line``| limit.
+  Reconciliation: ``include_nonreconciling`` keeps games whose play-by-play
+  score does not reconcile; ``reconcile_profile`` compares those games with
+  the kept ones (season, game class, P5/G5/FCS, total points, spread).
 """
 
 from __future__ import annotations
@@ -253,7 +263,8 @@ def cfb_states(plays: pl.DataFrame) -> pl.DataFrame:
 def nfl_states(pbp: pl.DataFrame) -> pl.DataFrame:
     """nflverse regular-season regulation plays with a valid state, a play type
     in NFL_STATE_PLAY_TYPES and ``ep``. nflverse kickoffs, tries and timeout
-    rows have a null down, so the population matches the CFB one."""
+    rows have a null down, so the population matches the CFB one. The
+    game-level closing ``spread_line`` is kept for the team-strength filter."""
     half = pl.col("game_half").replace_strict(
         {"Half1": 1, "Half2": 2}, default=None, return_dtype=pl.Int8
     )
@@ -269,6 +280,7 @@ def nfl_states(pbp: pl.DataFrame) -> pl.DataFrame:
         half.alias("half"),
         pl.col("half_seconds_remaining").cast(pl.Int64).alias("half_seconds_left"),
         "ep",
+        pl.col("spread_line").cast(pl.Float64),
     )
     return (
         add_buckets(states)
@@ -309,8 +321,11 @@ def cfbfastr_states(pbp: pl.DataFrame) -> pl.DataFrame:
 # --- Filters ----------------------------------------------------------------------
 
 
-def drop_reason(include_garbage_time: bool) -> pl.Expr:
-    """First failed filter per CFB row, else ``KEPT``. Needs cfb_states columns."""
+def drop_reason(
+    include_garbage_time: bool, include_nonreconciling: bool = False
+) -> pl.Expr:
+    """First failed filter per CFB row, else ``KEPT``. Needs cfb_states columns.
+    ``include_nonreconciling`` skips the ``game_not_reconciled`` step."""
     steps = [
         ("overtime", pl.col("half").is_null()),
         ("not_regular_season", ~pl.col("is_regular_season").fill_null(False)),
@@ -326,12 +341,20 @@ def drop_reason(include_garbage_time: bool) -> pl.Expr:
             pl.col("flag_unmapped_scoring").fill_null(False).any().over("game_id"),
         ),
         ("stale_period", pl.col("flag_stale_period").fill_null(False)),
+        ("garbage_time", pl.col("flag_garbage_time").fill_null(False)),
     ]
-    if not include_garbage_time:
-        steps.append(("garbage_time", pl.col("flag_garbage_time").fill_null(False)))
+    skipped = {
+        name
+        for name, include in (
+            ("game_not_reconciled", include_nonreconciling),
+            ("garbage_time", include_garbage_time),
+        )
+        if include
+    }
     expr = pl.when(False).then(pl.lit(KEPT))
     for name, failed in steps:
-        expr = expr.when(failed).then(pl.lit(name))
+        if name not in skipped:
+            expr = expr.when(failed).then(pl.lit(name))
     return expr.otherwise(pl.lit(KEPT))
 
 
@@ -446,11 +469,14 @@ def reweight_nfl(
     cfb: pl.DataFrame,
     nfl: pl.DataFrame,
     *,
+    keys: Sequence[str] = BUCKET,
     distance_cap: int = DISTANCE_CAP,
     time_bin: int = TIME_BIN,
 ) -> pl.DataFrame:
-    """Per CFB bucket: NFL raw and reweighted ``ep``, coverage and state mixes."""
-    keys, cell = list(BUCKET), [*BUCKET, "_dist", "yards_to_goal", "_tbin"]
+    """Per CFB ``keys`` group (default: bucket): NFL raw and reweighted ``ep``,
+    coverage and state mixes."""
+    keys = list(keys)
+    cell = [*keys, "_dist", "yards_to_goal", "_tbin"]
     cfb_cells = (
         _with_cells(cfb, distance_cap, time_bin)
         .group_by(cell)
@@ -712,6 +738,27 @@ def _compare_nfl(cfb_ep: pl.DataFrame, kept: pl.DataFrame, nfl: pl.DataFrame):
     return bucket_rows, gaps
 
 
+PPA_VERSIONS = ("ppa_api", "ppa_r2_capture")
+VERSION_VALUES = (*PPA_VERSIONS, "empirical_epa")
+
+
+def ppa_version_counts(kept: pl.DataFrame) -> dict[str, float | int | None]:
+    """PPA version summary over kept rows with ``empirical_epa``.
+
+    ``mean_<v>``: mean of each of ``ppa_api``, ``ppa_r2_capture`` over the rows
+    where it is non-null (None if there are none). ``n_both_versions`` and
+    ``mean_<v>_both`` (also for ``empirical_epa``): the same means on the
+    identical plays where all three are non-null, so the version effect is
+    not confounded by which plays each version covers. Nulls are never 0.
+    """
+    both = kept.drop_nulls(list(VERSION_VALUES))
+    return {
+        **{f"mean_{v}": kept[v].mean() for v in PPA_VERSIONS},
+        "n_both_versions": both.height,
+        **{f"mean_{v}_both": both[v].mean() for v in VERSION_VALUES},
+    }
+
+
 def _compare_cfbd(
     cfb_ep: pl.DataFrame,
     population_rows: pl.DataFrame,
@@ -721,21 +768,22 @@ def _compare_cfbd(
     ep = cfb_ep.select(*BUCKET, pl.col("mean").alias("ep"))
     kept = empirical_epa(population_rows, ep).filter(pl.col("reason") == KEPT)
     scored = kept.filter(
-        pl.col("ppa").is_not_null() & pl.col("empirical_epa").is_not_null()
-    ).with_columns(_diff=pl.col("empirical_epa") - pl.col("ppa"))
+        pl.col("ppa_api").is_not_null() & pl.col("empirical_epa").is_not_null()
+    ).with_columns(_diff=pl.col("empirical_epa") - pl.col("ppa_api"))
     counts = {
-        "ppa_null": kept["ppa"].null_count(),
+        "ppa_null": kept["ppa_api"].null_count(),
         "epa_null": kept["empirical_epa"].null_count(),
         "ppa_compared": scored.height,
         "mean_empirical_epa": kept["empirical_epa"].mean(),
-        "mean_ppa": scored["ppa"].mean(),
+        "mean_ppa": scored["ppa_api"].mean(),
+        **ppa_version_counts(kept),
     }
     boot = game_bootstrap(
-        scored, BUCKET, ["empirical_epa", "ppa", "_diff"], n_boot=n_boot, seed=seed
+        scored, BUCKET, ["empirical_epa", "ppa_api", "_diff"], n_boot=n_boot, seed=seed
     )
     epa, ppa = (
         _long(boot, "cfb_empirical_epa", "empirical_epa"),
-        _long(boot, "cfbd_ppa", "ppa"),
+        _long(boot, "cfbd_ppa", "ppa_api"),
     )
     diff = boot.filter(pl.col("value") == "_diff").select(
         *BUCKET, "n", pl.col("ci_lo").alias("_lo"), pl.col("ci_hi").alias("_hi")
@@ -847,15 +895,17 @@ def run_gap_test(
     n_boot: int = 1000,
     seed: int = 0,
     include_garbage_time: bool = False,
+    include_nonreconciling: bool = False,
     min_n: int = 200,
 ) -> GapResult:
     """Run every comparison. ``plays``: cfb_states output; ``nfl``: nfl_states
-    output; ``fastr``: cfbfastr_states output."""
+    output; ``fastr``: cfbfastr_states output. ``include_nonreconciling`` keeps
+    games whose score does not reconcile (in both garbage-time runs)."""
     garbage = "included" if include_garbage_time else "excluded"
     other_garbage = "excluded" if include_garbage_time else "included"
     plays = plays.with_columns(
-        reason=drop_reason(include_garbage_time),
-        _other_reason=drop_reason(not include_garbage_time),
+        reason=drop_reason(include_garbage_time, include_nonreconciling),
+        _other_reason=drop_reason(not include_garbage_time, include_nonreconciling),
     )
     filters = _tag(filter_counts(plays), garbage_time=garbage)
     buckets, gaps, coverage, drift, first_and_ten = [], [], [], [], []
@@ -912,6 +962,234 @@ def run_gap_test(
 
 def _seasons_era(era: str) -> list[str]:
     return list(ERAS) if era == POOLED else [era]
+
+
+# --- Sensitivity: team strength and reconciliation --------------------------------
+
+FIRST_AND_TEN_KEYS = ("half", "yard_band")
+P5_CONFERENCES = ("ACC", "Big 12", "Big Ten", "Pac-12", "SEC")
+"""Power-five conferences. FBS Independents (Notre Dame included) count as G5."""
+
+
+def closing_spread(lines: pl.DataFrame) -> pl.DataFrame:
+    """``game_id``, ``closing_spread``: the median ``spread`` across providers
+    per game, nulls ignored. Games with no non-null spread are absent.
+    ``lines``: one row per (game, provider), as ``cfb_epa.columns.LINES``."""
+    return (
+        lines.drop_nulls("spread")
+        .group_by("game_id")
+        .agg(closing_spread=pl.col("spread").median())
+        .sort("game_id")
+    )
+
+
+def within_spread(
+    df: pl.DataFrame, closing_spread: pl.DataFrame, max_abs_spread: float
+) -> pl.DataFrame:
+    """Rows of ``df`` whose game has |closing_spread| <= ``max_abs_spread``.
+    Games without a closing spread are dropped."""
+    close = closing_spread.filter(pl.col("closing_spread").abs() <= max_abs_spread)
+    return df.join(close.select("game_id"), on="game_id", how="semi")
+
+
+def kept_plays(
+    plays: pl.DataFrame,
+    *,
+    population: str = FBS_FBS,
+    include_nonreconciling: bool = False,
+) -> pl.DataFrame:
+    """Headline-filtered rows (garbage time excluded) of one population.
+    ``plays``: cfb_states output."""
+    return plays.filter(
+        (pl.col("game_class") == population)
+        & (drop_reason(False, include_nonreconciling) == KEPT)
+    )
+
+
+def first_and_ten_gap(
+    kept: pl.DataFrame, nfl: pl.DataFrame, *, n_boot: int, seed: int
+) -> pl.DataFrame:
+    """1st-and-10 CFB empirical EP minus reweighted NFL ``ep`` per half x yard
+    band, by the ``_compare_nfl`` method (NFL reweighted to the CFB cell mix and
+    held fixed; CFB CI from the game bootstrap). ``kept``: kept CFB rows;
+    ``nfl``: nfl_states rows."""
+    keys = list(FIRST_AND_TEN_KEYS)
+    first_and_ten = (pl.col("down") == 1) & (pl.col("distance") == 10)
+    cfb, nfl = kept.filter(first_and_ten), nfl.filter(first_and_ten)
+    boot = game_bootstrap(cfb, keys, ["next_score_points"], n_boot=n_boot, seed=seed)
+    weighted = reweight_nfl(cfb, nfl, keys=keys).select(*keys, "n_nfl", "nfl_rw_ep")
+    nfl_ep = pl.col("nfl_rw_ep")
+    return (
+        boot.join(weighted, on=keys, how="left")
+        .select(
+            *keys,
+            pl.col("n").alias("n_cfb"),
+            "n_nfl",
+            pl.col("mean").alias("cfb_ep"),
+            "nfl_rw_ep",
+            delta=pl.col("mean") - nfl_ep,
+            delta_lo=pl.col("ci_lo") - nfl_ep,
+            delta_hi=pl.col("ci_hi") - nfl_ep,
+        )
+        .sort("half", pl.col("yard_band").cast(pl.Enum(yard_band_order())))
+    )
+
+
+def first_and_ten_gaps(
+    plays: pl.DataFrame,
+    nfl: pl.DataFrame,
+    *,
+    n_boot: int = 1000,
+    seed: int = 0,
+    closing_spread: pl.DataFrame | None = None,
+    max_abs_spread: float | None = None,
+    nfl_max_abs_spread: float | None = None,
+    include_nonreconciling: bool = False,
+) -> pl.DataFrame:
+    """``first_and_ten_gap`` on FBS-FBS kept plays per era and pooled (``era``).
+
+    ``max_abs_spread`` keeps CFB games with |closing spread| within it (needs
+    ``closing_spread``; games without one are dropped). ``nfl_max_abs_spread``
+    keeps NFL games with |``spread_line``| within it. ``plays``: cfb_states
+    output; ``nfl``: nfl_states output.
+    """
+    kept = kept_plays(plays, include_nonreconciling=include_nonreconciling)
+    if max_abs_spread is not None:
+        if closing_spread is None:
+            raise ValueError("max_abs_spread needs closing_spread")
+        kept = within_spread(kept, closing_spread, max_abs_spread)
+    if nfl_max_abs_spread is not None:
+        nfl = nfl.filter(pl.col("spread_line").abs() <= nfl_max_abs_spread)
+    return pl.concat(
+        _tag(
+            first_and_ten_gap(
+                rows,
+                nfl.filter(pl.col("era").is_in(_seasons_era(era))),
+                n_boot=n_boot,
+                seed=seed,
+            ),
+            era=era,
+        ).select("era", pl.exclude("era"))
+        for era, rows in era_slices(kept)
+        if not rows.is_empty()
+    )
+
+
+def spread_coverage(kept: pl.DataFrame, closing_spread: pl.DataFrame) -> pl.DataFrame:
+    """Per era and pooled: games and plays in ``kept`` and the share of each
+    whose game has a closing spread."""
+    has = pl.col("game_id").is_in(closing_spread["game_id"].implode())
+    return pl.concat(
+        rows.select(
+            era=pl.lit(era),
+            games=pl.col("game_id").n_unique().cast(pl.Int64),
+            games_with_spread=pl.col("game_id").filter(has).n_unique().cast(pl.Int64),
+            plays=pl.len().cast(pl.Int64),
+            plays_with_spread=has.sum().cast(pl.Int64),
+        )
+        for era, rows in era_slices(kept)
+    ).with_columns(
+        game_share=pl.col("games_with_spread") / pl.col("games"),
+        play_share=pl.col("plays_with_spread") / pl.col("plays"),
+    )
+
+
+def _conference_label(classification: pl.Expr, conference: pl.Expr) -> pl.Expr:
+    """ "FCS" for an FCS side, else the side's conference."""
+    return (
+        pl.when(classification.str.to_lowercase() == "fcs")
+        .then(pl.lit("FCS"))
+        .otherwise(conference.fill_null("FBS (no conference)"))
+    )
+
+
+def _conference_group(label: pl.Expr) -> pl.Expr:
+    """P5, FCS, or G5 (other FBS conferences and FBS Independents)."""
+    return (
+        pl.when(label.is_in(P5_CONFERENCES))
+        .then(pl.lit("P5"))
+        .when(label == "FCS")
+        .then(label)
+        .otherwise(pl.lit("G5"))
+    )
+
+
+def _profile(games: pl.DataFrame, by: str) -> pl.DataFrame:
+    lead = [by, "reconciles", "games", "group_share"]
+    return (
+        games.group_by(by, "reconciles")
+        .agg(
+            games=pl.len().cast(pl.Int64),
+            mean_total_points=pl.col("total_points").mean(),
+            spread_share=pl.col("abs_spread").is_not_null().mean(),
+            mean_abs_spread=pl.col("abs_spread").mean(),
+        )
+        .with_columns(group_share=pl.col("games") / pl.col("games").sum().over(by))
+        .select(*lead, pl.exclude(lead))
+        .sort(by, "reconciles")
+    )
+
+
+def reconcile_profile(
+    games: pl.DataFrame,
+    reconciled: pl.DataFrame,
+    closing_spread: pl.DataFrame | None = None,
+) -> dict[str, pl.DataFrame]:
+    """Games kept (``game_reconciles`` true) versus excluded (false or null) by
+    the reconciliation filter: regular season, FBS-FBS and FBS-FCS.
+
+    ``games``: canonical games (``cfb_epa.columns.GAMES``); ``reconciled``: one
+    row per game with ``game_id``, ``game_class``, ``game_reconciles``.
+    Returns tables keyed ``season``, ``game_class``, ``conference_pair`` (the
+    P5/G5/FCS groups of both sides, sorted and joined by "-") and
+    ``conference`` (a game counts once for each distinct conference playing in
+    it; an FCS side counts as "FCS"). Each row: the group, ``reconciles``,
+    ``games``, ``group_share`` (share of the group's games), ``mean_total_points``
+    (official home + away), ``spread_share`` (games with a closing spread) and
+    ``mean_abs_spread``. Without ``closing_spread`` the spread columns are 0/null.
+    """
+    if closing_spread is None:
+        closing_spread = pl.DataFrame(
+            schema={"game_id": pl.Int64, "closing_spread": pl.Float64}
+        )
+    side = {
+        s: _conference_label(pl.col(f"{s}_classification"), pl.col(f"{s}_conference"))
+        for s in ("home", "away")
+    }
+    status = reconciled.select("game_id", "game_class", "game_reconciles").unique()
+    base = (
+        games.filter(pl.col("season_type") == "regular")
+        .rename({"id": "game_id"})
+        .join(status, on="game_id")
+        .filter(pl.col("game_class").is_in(POPULATIONS))
+        .join(closing_spread, on="game_id", how="left")
+        .select(
+            "game_id",
+            "season",
+            "game_class",
+            reconciles=pl.col("game_reconciles").fill_null(False),
+            total_points=pl.col("home_points") + pl.col("away_points"),
+            abs_spread=pl.col("closing_spread").abs(),
+            home=side["home"],
+            away=side["away"],
+        )
+        .with_columns(
+            conference_pair=pl.concat_list(
+                _conference_group(pl.col("home")), _conference_group(pl.col("away"))
+            )
+            .list.sort()
+            .list.join("-")
+        )
+    )
+    conferences = pl.concat(
+        base.with_columns(conference=pl.col(s)) for s in ("home", "away")
+    ).unique(["game_id", "conference"])
+    return {
+        "season": _profile(base, "season"),
+        "game_class": _profile(base, "game_class"),
+        "conference_pair": _profile(base, "conference_pair"),
+        "conference": _profile(conferences, "conference"),
+    }
 
 
 # --- Heatmaps --------------------------------------------------------------------

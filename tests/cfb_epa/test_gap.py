@@ -25,6 +25,7 @@ def synthetic_plays(seasons=(2016, 2022), games=6, seed=1) -> pl.DataFrame:
                 down, distance, ytg = STATES[i % 4]
                 minutes, seconds = CLOCKS[i % 4]
                 label = rng.choice(CLASSES)
+                ppa = None if i % 5 == 0 else rng.uniform(-2, 2)
                 offense, defense = ("A", "B") if (i // 2) % 2 == 0 else ("B", "A")
                 rows.append(
                     {
@@ -44,7 +45,11 @@ def synthetic_plays(seasons=(2016, 2022), games=6, seed=1) -> pl.DataFrame:
                         "play_type": "Rush",
                         "scoring": False,
                         "play_seq": i + 1,
-                        "ppa": None if i % 5 == 0 else rng.uniform(-2, 2),
+                        "ppa": ppa,
+                        "ppa_api": ppa,
+                        "ppa_r2_capture": (
+                            None if season < 2019 or ppa is None else ppa + 0.25
+                        ),
                         "next_score_class": label,
                         "next_score_points": POINTS[label],
                         "flag_stale_period": False,
@@ -53,7 +58,7 @@ def synthetic_plays(seasons=(2016, 2022), games=6, seed=1) -> pl.DataFrame:
                         "game_reconciles": True,
                     }
                 )
-    return pl.DataFrame(rows)
+    return pl.DataFrame(rows, infer_schema_length=None)
 
 
 def nfl_raw_from(plays: pl.DataFrame) -> pl.DataFrame:
@@ -70,6 +75,8 @@ def nfl_raw_from(plays: pl.DataFrame) -> pl.DataFrame:
         pl.col("yards_to_goal").cast(pl.Float64).alias("yardline_100"),
         pl.col("half_seconds_left").cast(pl.Float64).alias("half_seconds_remaining"),
         (pl.col("next_score_points") * 0.5).cast(pl.Float64).alias("ep"),
+        # One closing line per game: -8, -4, 0, 4 or 8.
+        ((pl.col("game_id") % 5) * 4.0 - 8.0).alias("spread_line"),
     )
 
 
@@ -464,9 +471,12 @@ def _run(plays, **kwargs):
     )
 
 
-def test_ppa_nulls_are_excluded_not_zero_filled():
+def test_cfbd_comparison_reads_ppa_api_and_excludes_its_nulls():
     # No garbage time, so every next state has a bucket EP and EPA is defined.
-    plays = synthetic_plays().with_columns(flag_garbage_time=pl.lit(False))
+    # The older ``ppa`` column is a constant that must never reach the output.
+    plays = synthetic_plays().with_columns(
+        flag_garbage_time=pl.lit(False), ppa=pl.lit(100.0)
+    )
     result = _run(plays)
 
     kept = (
@@ -475,10 +485,10 @@ def test_ppa_nulls_are_excluded_not_zero_filled():
         .filter(
             (pl.col("reason") == gap.KEPT)
             & (pl.col("game_class") == FBS)
-            & pl.col("ppa").is_not_null()
+            & pl.col("ppa_api").is_not_null()
         )
         .group_by(gap.BUCKET)
-        .agg(pl.len().alias("n_expected"), pl.col("ppa").mean().alias("expected"))
+        .agg(pl.len().alias("n_expected"), pl.col("ppa_api").mean().alias("expected"))
     )
     ppa = result.bucket_ep.filter(
         (pl.col("source") == "cfbd_ppa")
@@ -486,8 +496,9 @@ def test_ppa_nulls_are_excluded_not_zero_filled():
         & (pl.col("era") == gap.POOLED)
     ).join(kept, on=list(gap.BUCKET))
 
-    assert plays["ppa"].null_count() > 0
+    assert plays["ppa_api"].null_count() > 0
     assert result.coverage["ppa_null"].sum() > 0
+    assert result.coverage["mean_ppa"].max() < 10
     assert ppa.height == kept.height
     assert ppa["n"].to_list() == ppa["n_expected"].to_list()
     assert ppa["mean"].to_list() == pytest.approx(ppa["expected"].to_list())
@@ -609,3 +620,222 @@ def test_heatmap_renders_png_bytes():
     )
     png = gap.heatmap_png(gaps, "test")
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+# --- filters and PPA versions -------------------------------------------------
+
+
+def test_include_nonreconciling_keeps_a_game_the_default_drops():
+    states = gap.cfb_states(
+        synthetic_plays(games=2).with_columns(game_reconciles=pl.lit(None))
+    ).filter(pl.col("id") == 201601000)
+
+    default, included = (
+        states.select(gap.drop_reason(False, flag)).item() for flag in (False, True)
+    )
+
+    assert default == "game_not_reconciled"
+    assert included == gap.KEPT
+
+
+def test_ppa_version_counts_compare_versions_on_identical_plays():
+    kept = pl.DataFrame(
+        {
+            "ppa_api": [1.0, 2.0, None, 4.0],
+            "ppa_r2_capture": [None, 3.0, 5.0, 6.0],
+            "empirical_epa": [0.5, 0.1, 0.2, None],
+        }
+    )
+
+    counts = gap.ppa_version_counts(kept)
+
+    assert counts["mean_ppa_api"] == pytest.approx(7 / 3)
+    assert counts["mean_ppa_r2_capture"] == pytest.approx(14 / 3)
+    assert counts["n_both_versions"] == 1
+    assert counts["mean_ppa_api_both"] == pytest.approx(2.0)
+    assert counts["mean_ppa_r2_capture_both"] == pytest.approx(3.0)
+    assert counts["mean_empirical_epa_both"] == pytest.approx(0.1)
+
+
+def test_ppa_version_counts_are_null_not_zero_without_a_capture():
+    kept = pl.DataFrame(
+        {"ppa_api": [1.0], "ppa_r2_capture": [None], "empirical_epa": [0.5]},
+        schema_overrides={"ppa_r2_capture": pl.Float64},
+    )
+
+    counts = gap.ppa_version_counts(kept)
+
+    assert counts["mean_ppa_r2_capture"] is None
+    assert counts["n_both_versions"] == 0
+    assert counts["mean_ppa_api_both"] is None
+
+
+# --- team strength -------------------------------------------------------------
+
+
+def test_closing_spread_is_the_provider_median_ignoring_nulls():
+    lines = pl.DataFrame(
+        {
+            "game_id": [1, 1, 1, 1, 2, 2, 3],
+            "provider": ["a", "b", "c", "d", "a", "b", "a"],
+            "spread": [-3.0, -4.0, -7.0, None, None, None, 10.0],
+        }
+    )
+
+    out = gap.closing_spread(lines)
+
+    assert dict(out.iter_rows()) == {1: -4.0, 3: 10.0}
+
+
+def test_within_spread_drops_wide_and_spreadless_games():
+    plays = pl.DataFrame({"game_id": [1, 1, 2, 3, 4]})
+    spread = pl.DataFrame({"game_id": [1, 2, 3], "closing_spread": [-7.0, 7.5, 3.0]})
+
+    out = gap.within_spread(plays, spread, 7)
+
+    assert out["game_id"].to_list() == [1, 1, 3]
+
+
+def test_first_and_ten_gap_is_cfb_mean_minus_reweighted_nfl():
+    cfb = bucketed(
+        [
+            {**_state(10), "game_id": g, "next_score_points": p}
+            for g, p in ((1, 7), (2, 0))
+        ]
+    )
+    nfl = bucketed([_state(10, 2.0), _state(10, 4.0), _state(7, 9.0)])
+
+    out = gap.first_and_ten_gap(cfb, nfl, n_boot=50, seed=0).row(0, named=True)
+
+    assert (out["half"], out["yard_band"]) == (1, "71-80")
+    assert (out["n_cfb"], out["n_nfl"]) == (2, 2)
+    assert out["nfl_rw_ep"] == pytest.approx(3.0)
+    assert out["delta"] == pytest.approx(0.5)
+    assert out["delta_lo"] <= out["delta"] <= out["delta_hi"]
+
+
+def _first_and_ten(plays, **kwargs):
+    gaps = gap.first_and_ten_gaps(
+        gap.cfb_states(plays),
+        gap.nfl_states(nfl_raw_from(plays)),
+        n_boot=20,
+        **kwargs,
+    )
+    return gaps.filter(pl.col("era") == gap.POOLED)
+
+
+def test_cfb_spread_limit_keeps_only_close_games_with_a_spread():
+    plays = synthetic_plays()  # FBS-FBS games: 4 per season, 8 in all
+    spread = pl.DataFrame(
+        {"game_id": [201601, 201602, 202201], "closing_spread": [-3.0, 14.0, 7.0]}
+    )
+
+    every = _first_and_ten(plays)
+    close = _first_and_ten(plays, closing_spread=spread, max_abs_spread=7)
+
+    assert close["n_cfb"].sum() * 4 == every["n_cfb"].sum()
+    assert close["n_nfl"].to_list() == every["n_nfl"].to_list()
+
+
+def test_cfb_spread_limit_without_spreads_is_an_error():
+    with pytest.raises(ValueError, match="closing_spread"):
+        _first_and_ten(synthetic_plays(), max_abs_spread=7)
+
+
+def test_nfl_spread_limit_keeps_only_close_nfl_games():
+    plays = synthetic_plays()
+    nfl = gap.nfl_states(nfl_raw_from(plays))
+    close_nfl = nfl.filter(
+        (pl.col("down") == 1)
+        & (pl.col("distance") == 10)
+        & (pl.col("spread_line").abs() <= 4)
+    )
+
+    every = _first_and_ten(plays)
+    close = _first_and_ten(plays, nfl_max_abs_spread=4)
+
+    assert close["n_nfl"].sum() == close_nfl.height
+    assert close["n_nfl"].sum() < every["n_nfl"].sum()
+    assert close["n_cfb"].to_list() == every["n_cfb"].to_list()
+
+
+def test_spread_coverage_counts_games_and_plays_with_a_spread():
+    kept = pl.DataFrame(
+        {"game_id": [1, 1, 1, 2, 3], "era": ["2015-2019"] * 3 + ["2021-2025"] * 2}
+    )
+    spread = pl.DataFrame({"game_id": [1, 3], "closing_spread": [1.0, 2.0]})
+
+    out = gap.spread_coverage(kept, spread)
+
+    pooled = out.filter(pl.col("era") == gap.POOLED).row(0, named=True)
+    assert (pooled["games"], pooled["games_with_spread"]) == (3, 2)
+    assert (pooled["plays"], pooled["plays_with_spread"]) == (5, 4)
+    assert pooled["play_share"] == pytest.approx(0.8)
+    early = out.filter(pl.col("era") == "2015-2019").row(0, named=True)
+    assert early["game_share"] == pytest.approx(1.0)
+
+
+# --- reconciliation profile ----------------------------------------------------
+
+
+def _profile_fixture():
+    games = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5],
+            "season": [2023] * 5,
+            "season_type": ["regular", "regular", "regular", "postseason", "regular"],
+            "home_conference": ["SEC", "Mid-American", "FBS Independents", "SEC", "X"],
+            "away_conference": ["Big Ten", "Big Sky", "ACC", "SEC", "Y"],
+            "home_classification": ["fbs", "fbs", "fbs", "fbs", "fcs"],
+            "away_classification": ["fbs", "fcs", "fbs", "fbs", "fcs"],
+            "home_points": [30, 40, 21, 10, 3],
+            "away_points": [20, 10, 14, 7, 0],
+        }
+    )
+    reconciled = pl.DataFrame(
+        {
+            "game_id": [1, 2, 3, 4, 5],
+            "game_class": [FBS, "FBS-FCS", FBS, FBS, "FCS-FCS"],
+            "game_reconciles": [True, False, None, False, False],
+        }
+    )
+    spread = pl.DataFrame({"game_id": [1, 3], "closing_spread": [-3.0, 10.0]})
+    return gap.reconcile_profile(games, reconciled, spread)
+
+
+def _by(table: pl.DataFrame, column: str) -> dict:
+    return {
+        (row[column], row["reconciles"]): row for row in table.iter_rows(named=True)
+    }
+
+
+def test_reconcile_profile_compares_excluded_and_kept_regular_season_games():
+    season = _by(_profile_fixture()["season"], "season")
+
+    excluded, kept = season[(2023, False)], season[(2023, True)]
+    assert (excluded["games"], kept["games"]) == (2, 1)
+    assert excluded["group_share"] == pytest.approx(2 / 3)
+    assert excluded["mean_total_points"] == pytest.approx((50 + 35) / 2)
+    assert excluded["spread_share"] == pytest.approx(0.5)
+    assert excluded["mean_abs_spread"] == pytest.approx(10.0)
+    assert kept["mean_abs_spread"] == pytest.approx(3.0)
+
+
+def test_reconcile_profile_groups_p5_g5_fcs_and_conferences():
+    profile = _profile_fixture()
+
+    pairs = _by(profile["conference_pair"], "conference_pair")
+    conferences = _by(profile["conference"], "conference")
+    classes = _by(profile["game_class"], "game_class")
+
+    assert set(pairs) == {("P5-P5", True), ("FCS-G5", False), ("G5-P5", False)}
+    assert set(conferences) == {
+        ("SEC", True),
+        ("Big Ten", True),
+        ("Mid-American", False),
+        ("FCS", False),
+        ("FBS Independents", False),
+        ("ACC", False),
+    }
+    assert classes[(FBS, False)]["group_share"] == pytest.approx(0.5)
+    assert classes[("FBS-FCS", False)]["games"] == 1
