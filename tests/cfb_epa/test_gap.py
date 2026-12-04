@@ -63,6 +63,7 @@ def nfl_raw_from(plays: pl.DataFrame) -> pl.DataFrame:
         pl.col("game_id").cast(pl.String),
         pl.col("season").cast(pl.Int32),
         pl.lit("REG").alias("season_type"),
+        pl.lit("run").alias("play_type"),
         pl.format("Half{}", pl.col("half")).alias("game_half"),
         pl.col("down").cast(pl.Float64),
         pl.col("distance").cast(pl.Float64).alias("ydstogo"),
@@ -85,6 +86,7 @@ def cfbfastr_raw_from(plays: pl.DataFrame) -> pl.DataFrame:
         "distance",
         pl.col("yards_to_goal").alias("start.yardsToEndzone"),
         pl.col("half_seconds_left").alias("start.TimeSecsRem"),
+        pl.col("play_type").alias("orig_play_type"),
         pl.lit(1.5).alias("EP_start"),
     )
 
@@ -169,6 +171,7 @@ def test_last_two_minutes_uses_seconds_left_in_half(period, minutes, seconds, la
             "down": [1],
             "distance": [10],
             "yards_to_goal": [75],
+            "play_type": ["Rush"],
         }
     )
     assert gap.cfb_states(plays)["last_two_min"].item() is last_two
@@ -184,9 +187,49 @@ def test_overtime_and_bad_down_are_invalid_states():
             "down": [1, 0, 2],
             "distance": [10, 10, 10],
             "yards_to_goal": [25, 75, 75],
+            "play_type": ["Rush"] * 3,
         }
     )
     assert gap.cfb_states(plays)["valid_state"].to_list() == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("play_type", "play_class", "valid"),
+    [
+        ("Rush", gap.SCRIMMAGE, True),
+        ("Punt", gap.SCRIMMAGE, True),
+        ("Field Goal Good", gap.SCRIMMAGE, True),
+        ("Penalty", gap.SCRIMMAGE, True),
+        ("Kickoff", gap.NON_SCRIMMAGE, False),
+        ("Kickoff Return (Offense)", gap.NON_SCRIMMAGE, False),
+        ("Timeout", gap.NON_SCRIMMAGE, False),
+        ("End Period", gap.NON_SCRIMMAGE, False),
+        ("Brand New Type", gap.UNKNOWN_PLAY_TYPE, False),
+        (None, gap.UNKNOWN_PLAY_TYPE, False),
+    ],
+)
+def test_only_scrimmage_play_types_are_valid_states(play_type, play_class, valid):
+    # Every row has a complete, valid-looking state (a kickoff from the 35).
+    plays = pl.DataFrame(
+        {
+            "season": [2016],
+            "period": [1],
+            "clock_minutes": [15],
+            "clock_seconds": [0],
+            "down": [1],
+            "distance": [10],
+            "yards_to_goal": [65],
+            "play_type": [play_type],
+        },
+        schema_overrides={"play_type": pl.String},
+    )
+    states = gap.cfb_states(plays)
+    assert states["play_class"].item() == play_class
+    assert states["valid_state"].item() is valid
+
+
+def test_scrimmage_and_non_scrimmage_sets_are_disjoint():
+    assert not gap.SCRIMMAGE_PLAY_TYPES & gap.NON_SCRIMMAGE_PLAY_TYPES
 
 
 # --- bootstrap ----------------------------------------------------------------
@@ -331,6 +374,35 @@ def test_empirical_epa_is_minus_ep_at_end_of_half_and_skips_invalid_rows():
     assert out["empirical_epa"].to_list() == pytest.approx([0.6 - 1.0, -0.6, -0.3])
 
 
+def test_next_state_after_punt_skips_timeout_and_kickoff_rows():
+    plays = gap.cfb_states(
+        pl.DataFrame(
+            {
+                "game_id": [1] * 4,
+                "season": [2016] * 4,
+                "play_seq": [1, 2, 3, 4],
+                "period": [1] * 4,
+                "clock_minutes": [10, 9, 9, 9],
+                "clock_seconds": [0] * 4,
+                "down": [4, 2, 1, 1],
+                "distance": [5, 3, 10, 10],
+                "yards_to_goal": [60, 30, 65, 80],
+                "offense": ["A", "B", "A", "B"],
+                "play_type": ["Punt", "Timeout", "Kickoff", "Rush"],
+                "scoring": [False] * 4,
+                "next_score_points": [0] * 4,
+            }
+        )
+    )
+    # Every row gets a distinct bucket EP, so choosing a wrong next row shows.
+    ep = plays.select(*gap.BUCKET).with_columns(ep=pl.Series([0.5, 3.0, 2.0, 1.2]))
+
+    out = gap.empirical_epa(plays, ep).sort("play_seq")
+
+    assert out["play_seq"].to_list() == [1, 4]
+    assert out["empirical_epa"].to_list() == pytest.approx([-1.2 - 0.5, -1.2])
+
+
 # --- drift model --------------------------------------------------------------
 
 
@@ -443,6 +515,50 @@ def test_run_reports_filters_eras_populations_and_drift():
         "method"
     ].unique().to_list() == ["play_join"]
     assert result.drift.height == 2 * 3
+
+
+def test_non_scrimmage_and_unknown_rows_are_counted_and_kept_out_of_bucket_ep():
+    # Game 201601 (FBS-FBS): play 1 is a kickoff from the 35 (1st and 10 at 65,
+    # a valid-looking state), play 2 a timeout and play 3 an unknown type.
+    play_type = (
+        pl.when(pl.col("game_id") != 201601)
+        .then(pl.col("play_type"))
+        .otherwise(
+            pl.col("play_seq").replace_strict(
+                {1: "Kickoff", 2: "Timeout", 3: "Brand New Type"}, default="Rush"
+            )
+        )
+    )
+    plays = (
+        synthetic_plays()
+        .with_columns(flag_garbage_time=pl.lit(False))
+        .with_columns(
+            play_type=play_type,
+            yards_to_goal=pl.when(pl.col("id") == 201601001)
+            .then(65)
+            .otherwise(pl.col("yards_to_goal")),
+        )
+    )
+
+    result = _run(plays)
+
+    reasons = dict(
+        result.filters.group_by("reason").agg(pl.col("rows").sum()).iter_rows()
+    )
+    assert reasons["non_scrimmage"] == 2
+    assert reasons["unknown_play_type"] == 1
+    cfb_ep = result.bucket_ep.filter(
+        (pl.col("source") == "cfb_empirical_ep")
+        & (pl.col("population") == FBS)
+        & (pl.col("era") == gap.POOLED)
+        & (pl.col("garbage_time") == "excluded")
+    )
+    fbs_plays = plays.filter(pl.col("game_class") == FBS).height
+    assert cfb_ep["n"].sum() == fbs_plays - 3
+    # No synthetic scrimmage play is 1st down at 61-70; only the kickoff was.
+    assert cfb_ep.filter(
+        (pl.col("down") == 1) & (pl.col("yard_band") == "61-70")
+    ).is_empty()
 
 
 def test_cfbfastr_falls_back_to_own_states_when_play_ids_do_not_join():

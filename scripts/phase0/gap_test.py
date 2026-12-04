@@ -6,7 +6,7 @@ Reads from the project bucket (never fetches; exits 1 listing any missing key):
     external/cfbfastr/pbp/play_by_play_YYYY.parquet
     (scripts/phase0/fetch_external.py)
 for 2015-2019 and 2021-2025. Writes (unless --dry-run) under derived/gap/v0/:
-bucket_ep, gaps_ranked, drift, filters and coverage parquet files plus
+bucket_ep, gaps_ranked, drift, filters, coverage and first_and_ten parquet files plus
 fig/*.png delta heatmaps, and prints a markdown summary. Method notes are in
 the ``cfb_epa.gap`` module docstring.
 
@@ -220,6 +220,33 @@ def _garbage_sensitivity(bucket_ep: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _first_and_ten_curve(first_and_ten: pl.DataFrame) -> pl.DataFrame:
+    """Headline 1st-and-10 EP: one row per yard band, one column per half x era,
+    plus pooled n per half."""
+    rows = first_and_ten.filter(pl.col("population") == FBS_FBS)
+    order = pl.DataFrame({"yard_band": gap.yard_band_order()})
+    ep = rows.with_columns(column=pl.format("ep H{} {}", "half", "era")).pivot(
+        "column", index="yard_band", values="ep"
+    )
+    n = (
+        rows.filter(pl.col("era") == gap.POOLED)
+        .with_columns(column=pl.format("n H{} pooled", "half"))
+        .pivot("column", index="yard_band", values="n")
+    )
+    columns = [
+        f"ep H{half} {era}" for half in (1, 2) for era in (*gap.ERAS, gap.POOLED)
+    ]
+    return (
+        order.join(ep, on="yard_band", how="left", maintain_order="left")
+        .join(n, on="yard_band", how="left", maintain_order="left")
+        .select(
+            "yard_band",
+            *(pl.col(c) for c in columns if c in ep.columns),
+            *(c for c in ("n H1 pooled", "n H2 pooled") if c in n.columns),
+        )
+    )
+
+
 def markdown(result: gap.GapResult, args: argparse.Namespace) -> str:
     garbage = "included" if args.include_garbage_time else "excluded"
     filters = result.filters.pivot(
@@ -239,6 +266,20 @@ def markdown(result: gap.GapResult, args: argparse.Namespace) -> str:
         "## Coverage (kept plays, CFBD ppa, cfbfastR join)",
         "",
         *_table(result.coverage),
+        "",
+        f"## Sanity: CFB empirical EP on 1st-and-10 by yard band, {FBS_FBS}",
+        "",
+        "Should fall as yards to goal grow (apart from noise).",
+        "",
+        *_table(_first_and_ten_curve(result.first_and_ten)),
+        "",
+        "## Sanity: mean empirical EPA over kept plays (should be near 0)",
+        "",
+        *_table(
+            result.coverage.select(
+                "population", "era", "mean_empirical_epa", "mean_ppa"
+            )
+        ),
         "",
         "## Gap overview (n-weighted over buckets; Δ = CFB − other)",
         "",
@@ -277,6 +318,7 @@ def write_outputs(project, result: gap.GapResult, figures: dict[str, bytes]) -> 
         ("drift", result.drift),
         ("filters", result.filters),
         ("coverage", result.coverage),
+        ("first_and_ten", result.first_and_ten),
     ):
         project.put_parquet(f"{PREFIX}/{name}.parquet", frame)
     for name, png in figures.items():

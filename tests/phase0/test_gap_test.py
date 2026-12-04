@@ -96,14 +96,25 @@ def test_run_writes_tables_and_heatmaps(capsys):
 
     assert code == 0
     written = set(project.writes)
-    for name in ("bucket_ep", "gaps_ranked", "drift", "filters", "coverage"):
+    for name in (
+        "bucket_ep",
+        "gaps_ranked",
+        "drift",
+        "filters",
+        "coverage",
+        "first_and_ten",
+    ):
         assert f"derived/gap/v0/{name}.parquet" in written
     figures = [key for key in written if key.startswith("derived/gap/v0/fig/")]
     # 2 comparisons x 2 populations x 3 eras.
     assert len(figures) == 12
     assert all(project.frames[key][:4] == b"\x89PNG" for key in figures)
     assert "derived/gap/v0/fig/cfb_vs_nflfastr_fbs_fbs_pooled.png" in written
-    assert "Garbage-time sensitivity" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Garbage-time sensitivity" in out
+    assert "Sanity: CFB empirical EP on 1st-and-10" in out
+    assert "| 71-80 |" in out
+    assert "mean_empirical_epa" in out
 
 
 @pytest.mark.parametrize("flag", ["--bootstrap", "--min-n"])

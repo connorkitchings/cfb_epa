@@ -5,6 +5,18 @@ Every source is mapped to one state vocabulary (``down``, ``distance``,
 
 Design choices (documented once, here):
 
+- **State population.** A row is an EP state only if it has a valid bucket and
+  is a scrimmage-type play. CFBD play types are classified explicitly
+  (``SCRIMMAGE_PLAY_TYPES`` kept, ``NON_SCRIMMAGE_PLAY_TYPES`` dropped as
+  ``non_scrimmage``): kickoffs carry down 1, distance 10 and the kicking team's
+  65 yards to goal, and timeouts repeat the next play's state, so neither is a
+  state. Punts, field goals and penalties are kept, as nflfastR keeps them. A
+  play type in neither set (or null) is dropped as ``unknown_play_type`` and
+  counted in the filter table, never silently kept. The same population feeds
+  the CFB bucket means, the next-state lookup of empirical EPA, the ppa
+  comparison and the cfbfastR join. cfbfastR's own states are classified the
+  same way by ``orig_play_type`` (the CFBD type); nflverse states need a play
+  type in ``NFL_STATE_PLAY_TYPES``.
 - **CFB empirical EP** per bucket is the mean ``next_score_points``. Its 95% CI is
   a percentile bootstrap that resamples whole games with Poisson(1) weights.
 - **NFL** (nflfastR ``ep``) uses regular-season (``REG``) plays only, mirroring the
@@ -22,7 +34,8 @@ Design choices (documented once, here):
   the play's own ``next_score_points`` on a scoring-event row (see
   ``scoring_event``; labels count a TD as 7, so no kickoff term),
   otherwise EP of the next valid-state play in the same game and half by
-  ``play_seq`` (rows without a valid down/distance/yard line are skipped),
+  ``play_seq`` (non-state rows, such as kickoffs, timeouts and rows without a
+  valid down/distance/yard line, are skipped),
   negated when that play's offense differs (change of possession), and 0 when
   the half has no later valid-state play. ``ppa`` is never filled: rows with
   null ``ppa`` (or null EPA) are dropped. The delta is the paired per-play
@@ -78,6 +91,73 @@ GAP_LEAD_COLUMNS = (
     "low_n",
     "score",
     "method",
+)
+SCRIMMAGE_PLAY_TYPES = frozenset(
+    {
+        "Rush",
+        "Rushing Touchdown",
+        "Pass",
+        "Pass Completion",
+        "Pass Reception",
+        "Pass Incompletion",
+        "Passing Touchdown",
+        "Sack",
+        "Interception",
+        "Pass Interception Return",
+        "Interception Return Touchdown",
+        "Fumble",
+        "Fumble Recovery (Own)",
+        "Fumble Recovery (Opponent)",
+        "Fumble Return Touchdown",
+        "Safety",
+        "Penalty",
+        "Punt",
+        "Punt Return",
+        "Punt Return Touchdown",
+        "Blocked Punt",
+        "Blocked Punt Touchdown",
+        "Field Goal Good",
+        "Field Goal Missed",
+        "Blocked Field Goal",
+        "Blocked Field Goal Touchdown",
+        "Missed Field Goal Return",
+        "Missed Field Goal Return Touchdown",
+    }
+)
+"""CFBD play types that are EP states: scrimmage plays, punts, FGs, penalties.
+"Punt Return" rows are punts typed from the punting offense (verified)."""
+
+NON_SCRIMMAGE_PLAY_TYPES = frozenset(
+    {
+        "Kickoff",
+        "Kickoff Return (Offense)",
+        "Kickoff Return Touchdown",
+        *TRY_PLAY_TYPES,
+        "Timeout",
+        "End Period",
+        "End of Half",
+        "End of Game",
+        "End of Regulation",
+        "Coin Toss",
+        "placeholder",
+        "Uncategorized",
+    }
+)
+"""CFBD play types that are never EP states (free kicks, tries, administrative)."""
+
+NFL_STATE_PLAY_TYPES = (
+    "pass",
+    "run",
+    "punt",
+    "field_goal",
+    "no_play",
+    "qb_kneel",
+    "qb_spike",
+)
+SCRIMMAGE, NON_SCRIMMAGE, UNKNOWN_PLAY_TYPE = (
+    "scrimmage",
+    "non_scrimmage",
+    "unknown_play_type",
 )
 _DIST_BREAKS = ((1, "1"), (3, "2-3"), (6, "4-6"), (10, "7-10"))
 _YARD_BREAKS = ((3, "1-3"), (10, "4-10"), (20, "11-20"))
@@ -139,24 +219,48 @@ def era_of(season: pl.Expr) -> pl.Expr:
     return expr
 
 
+def play_class(play_type: pl.Expr) -> pl.Expr:
+    """SCRIMMAGE, NON_SCRIMMAGE or UNKNOWN_PLAY_TYPE (also for null) per CFBD type."""
+    return (
+        pl.when(play_type.is_in(list(SCRIMMAGE_PLAY_TYPES)))
+        .then(pl.lit(SCRIMMAGE))
+        .when(play_type.is_in(list(NON_SCRIMMAGE_PLAY_TYPES)))
+        .then(pl.lit(NON_SCRIMMAGE))
+        .otherwise(pl.lit(UNKNOWN_PLAY_TYPE))
+    )
+
+
+def _scrimmage_only(states: pl.DataFrame) -> pl.DataFrame:
+    """Add ``play_class`` and restrict ``valid_state`` to scrimmage play types."""
+    return states.with_columns(play_class=play_class(pl.col("play_type"))).with_columns(
+        valid_state=pl.col("valid_state") & (pl.col("play_class") == SCRIMMAGE)
+    )
+
+
 def cfb_states(plays: pl.DataFrame) -> pl.DataFrame:
-    """The v0 play table with states, buckets and ``era``."""
+    """The v0 play table with states, buckets, ``play_class`` and ``era``."""
     clock = pl.col("clock_minutes") * 60 + pl.col("clock_seconds")
     first_of_half = pl.col("period").is_in([1, 3])
-    return add_buckets(
+    states = add_buckets(
         plays.with_columns(
             half=half_of(pl.col("period")),
             half_seconds_left=pl.when(first_of_half).then(clock + 900).otherwise(clock),
         )
-    ).with_columns(era=era_of(pl.col("season")))
+    )
+    return _scrimmage_only(states).with_columns(era=era_of(pl.col("season")))
 
 
 def nfl_states(pbp: pl.DataFrame) -> pl.DataFrame:
-    """nflverse regular-season regulation plays with a valid state and ``ep``."""
+    """nflverse regular-season regulation plays with a valid state, a play type
+    in NFL_STATE_PLAY_TYPES and ``ep``. nflverse kickoffs, tries and timeout
+    rows have a null down, so the population matches the CFB one."""
     half = pl.col("game_half").replace_strict(
         {"Half1": 1, "Half2": 2}, default=None, return_dtype=pl.Int8
     )
-    states = pbp.filter(pl.col("season_type") == "REG").select(
+    states = pbp.filter(
+        (pl.col("season_type") == "REG")
+        & pl.col("play_type").is_in(NFL_STATE_PLAY_TYPES)
+    ).select(
         "game_id",
         pl.col("season").cast(pl.Int64),
         pl.col("down").cast(pl.Int64),
@@ -174,7 +278,9 @@ def nfl_states(pbp: pl.DataFrame) -> pl.DataFrame:
 
 
 def cfbfastr_states(pbp: pl.DataFrame) -> pl.DataFrame:
-    """cfbfastR regular-season regulation plays with a valid state and EP_start.
+    """cfbfastR regular-season regulation plays with a valid state and EP_start,
+    restricted to scrimmage plays by ``orig_play_type`` (the CFBD type, so
+    ``play_class`` applies; a null or unknown type is dropped).
 
     ``start.TimeSecsRem`` is seconds left in the half (verified: equals the
     clock plus 900 in periods 1 and 3 on the 2023 file).
@@ -190,10 +296,11 @@ def cfbfastr_states(pbp: pl.DataFrame) -> pl.DataFrame:
         pl.col("start.yardsToEndzone").cast(pl.Int64).alias("yards_to_goal"),
         half_of(pl.col("period")).alias("half"),
         pl.col("start.TimeSecsRem").cast(pl.Int64).alias("half_seconds_left"),
+        pl.col("orig_play_type").alias("play_type"),
         "EP_start",
     )
     return (
-        add_buckets(states)
+        _scrimmage_only(add_buckets(states))
         .filter(pl.col("valid_state") & pl.col("EP_start").is_not_null())
         .with_columns(era=era_of(pl.col("season")))
     )
@@ -207,6 +314,8 @@ def drop_reason(include_garbage_time: bool) -> pl.Expr:
     steps = [
         ("overtime", pl.col("half").is_null()),
         ("not_regular_season", ~pl.col("is_regular_season").fill_null(False)),
+        ("unknown_play_type", pl.col("play_class") == UNKNOWN_PLAY_TYPE),
+        ("non_scrimmage", pl.col("play_class") == NON_SCRIMMAGE),
         (
             "invalid_state",
             ~pl.col("valid_state") | pl.col("next_score_points").is_null(),
@@ -526,6 +635,17 @@ class GapResult:
     drift: pl.DataFrame
     filters: pl.DataFrame
     coverage: pl.DataFrame
+    first_and_ten: pl.DataFrame
+
+
+def first_and_ten_ep(kept: pl.DataFrame) -> pl.DataFrame:
+    """Sanity curve: mean next_score_points on 1st-and-10 by half and yard band."""
+    return (
+        kept.filter((pl.col("down") == 1) & (pl.col("distance") == 10))
+        .group_by("half", "yard_band")
+        .agg(n=pl.len(), ep=pl.col("next_score_points").mean())
+        .sort("half", "yard_band")
+    )
 
 
 def _long(boot: pl.DataFrame, source: str, value: str) -> pl.DataFrame:
@@ -607,6 +727,8 @@ def _compare_cfbd(
         "ppa_null": kept["ppa"].null_count(),
         "epa_null": kept["empirical_epa"].null_count(),
         "ppa_compared": scored.height,
+        "mean_empirical_epa": kept["empirical_epa"].mean(),
+        "mean_ppa": scored["ppa"].mean(),
     }
     boot = game_bootstrap(
         scored, BUCKET, ["empirical_epa", "ppa", "_diff"], n_boot=n_boot, seed=seed
@@ -736,7 +858,7 @@ def run_gap_test(
         _other_reason=drop_reason(not include_garbage_time),
     )
     filters = _tag(filter_counts(plays), garbage_time=garbage)
-    buckets, gaps, coverage, drift = [], [], [], []
+    buckets, gaps, coverage, drift, first_and_ten = [], [], [], [], []
     for population in POPULATIONS:
         pop = plays.filter(pl.col("game_class") == population)
         for era, rows in era_slices(pop):
@@ -766,6 +888,7 @@ def run_gap_test(
             ]
             gaps += [_tag(g, **tags) for g in (nfl_gaps, cfbd_gaps, fastr_gaps)]
             coverage.append({**tags, "kept": kept.height, **cfbd_counts, **join})
+            first_and_ten.append(_tag(first_and_ten_ep(kept), **tags))
         drift.append(
             _tag(
                 drift_table(pop.filter(pl.col("reason") == KEPT)), population=population
@@ -783,6 +906,7 @@ def run_gap_test(
         drift=pl.concat(drift),
         filters=filters,
         coverage=pl.DataFrame(coverage),
+        first_and_ten=pl.concat(first_and_ten),
     )
 
 
