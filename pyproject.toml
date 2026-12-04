@@ -13,6 +13,8 @@ dependencies = [
     "pyarrow>=22",
     "boto3>=1.44.18",
     "python-dotenv>=1.1.1",
+    "matplotlib>=3.10.5",
+    "numpy>=2.2.6",
 ]
 
 [project.optional-dependencies]

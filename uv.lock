@@ -618,6 +618,9 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
+    { name = "matplotlib" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "polars", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "polars", version = "2.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pyarrow", version = "25.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -663,11 +666,13 @@ requires-dist = [
     { name = "bandit", marker = "extra == 'security'", specifier = ">=1.7.9" },
     { name = "boto3", specifier = ">=1.44.18" },
     { name = "jupyter", marker = "extra == 'data-science'", specifier = ">=1.0" },
+    { name = "matplotlib", specifier = ">=3.10.5" },
     { name = "mkdocs", marker = "extra == 'dev'", specifier = ">=1.6.0" },
     { name = "mkdocs-material", marker = "extra == 'dev'", specifier = ">=9.0" },
     { name = "mlflow", marker = "extra == 'mlops'", specifier = ">=2.0" },
     { name = "nbformat", marker = "extra == 'data-science'", specifier = ">=5.10.4" },
     { name = "nbstripout", marker = "extra == 'data-science'", specifier = ">=0.7.1" },
+    { name = "numpy", specifier = ">=2.2.6" },
     { name = "openlineage-python", marker = "extra == 'mlops'", specifier = ">=1.15.0" },
     { name = "polars", specifier = ">=2.0.0" },
     { name = "prefect", marker = "extra == 'mlops'", specifier = ">=2.19.0" },

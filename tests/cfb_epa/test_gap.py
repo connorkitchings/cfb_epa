@@ -1,0 +1,495 @@
+import math
+import random
+
+import polars as pl
+import pytest
+
+from cfb_epa import gap
+from cfb_epa.labels import POINTS
+
+FBS = "FBS-FBS"
+# (down, distance, yards_to_goal) cycled through every synthetic game.
+STATES = ((1, 10, 75), (2, 6, 70), (3, 3, 45), (1, 10, 20))
+CLOCKS = ((14, 0), (9, 30), (4, 0), (1, 30))
+CLASSES = list(POINTS)
+
+
+def synthetic_plays(seasons=(2016, 2022), games=6, seed=1) -> pl.DataFrame:
+    """A small v0-shaped play table: 16 plays per game over four periods."""
+    rng = random.Random(seed)
+    rows = []
+    for season in seasons:
+        for g in range(games):
+            game_id = season * 100 + g
+            for i in range(16):
+                down, distance, ytg = STATES[i % 4]
+                minutes, seconds = CLOCKS[i % 4]
+                label = rng.choice(CLASSES)
+                offense, defense = ("A", "B") if (i // 2) % 2 == 0 else ("B", "A")
+                rows.append(
+                    {
+                        "game_id": game_id,
+                        "id": game_id * 1000 + i,
+                        "season": season,
+                        "game_class": FBS if g % 3 else "FBS-FCS",
+                        "is_regular_season": True,
+                        "period": 1 + i // 4,
+                        "clock_minutes": minutes,
+                        "clock_seconds": seconds,
+                        "down": down,
+                        "distance": distance,
+                        "yards_to_goal": ytg,
+                        "offense": offense,
+                        "defense": defense,
+                        "play_type": "Rush",
+                        "scoring": False,
+                        "play_seq": i + 1,
+                        "ppa": None if i % 5 == 0 else rng.uniform(-2, 2),
+                        "next_score_class": label,
+                        "next_score_points": POINTS[label],
+                        "flag_stale_period": False,
+                        "flag_garbage_time": i == 15,
+                        "flag_unmapped_scoring": False,
+                        "game_reconciles": True,
+                    }
+                )
+    return pl.DataFrame(rows)
+
+
+def nfl_raw_from(plays: pl.DataFrame) -> pl.DataFrame:
+    """nflverse-shaped rows (float columns, Half1/Half2) for the same states."""
+    states = gap.cfb_states(plays)
+    return states.select(
+        pl.col("game_id").cast(pl.String),
+        pl.col("season").cast(pl.Int32),
+        pl.lit("REG").alias("season_type"),
+        pl.format("Half{}", pl.col("half")).alias("game_half"),
+        pl.col("down").cast(pl.Float64),
+        pl.col("distance").cast(pl.Float64).alias("ydstogo"),
+        pl.col("yards_to_goal").cast(pl.Float64).alias("yardline_100"),
+        pl.col("half_seconds_left").cast(pl.Float64).alias("half_seconds_remaining"),
+        (pl.col("next_score_points") * 0.5).cast(pl.Float64).alias("ep"),
+    )
+
+
+def cfbfastr_raw_from(plays: pl.DataFrame) -> pl.DataFrame:
+    """cfbfastR-shaped rows sharing the CFB (game_id, id) keys."""
+    states = gap.cfb_states(plays)
+    return states.select(
+        "game_id",
+        "id",
+        "season",
+        pl.lit("regular").alias("season_type"),
+        "period",
+        "down",
+        "distance",
+        pl.col("yards_to_goal").alias("start.yardsToEndzone"),
+        pl.col("half_seconds_left").alias("start.TimeSecsRem"),
+        pl.lit(1.5).alias("EP_start"),
+    )
+
+
+def bucketed(rows: list[dict]) -> pl.DataFrame:
+    return gap.add_buckets(pl.DataFrame(rows))
+
+
+# --- buckets ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("distance", "band"),
+    [
+        (1, "1"),
+        (2, "2-3"),
+        (3, "2-3"),
+        (4, "4-6"),
+        (6, "4-6"),
+        (7, "7-10"),
+        (10, "7-10"),
+        (11, "11+"),
+        (25, "11+"),
+        (0, None),
+        (None, None),
+    ],
+)
+def test_distance_band_edges(distance, band):
+    df = pl.DataFrame({"d": [distance]}, schema={"d": pl.Int64})
+    assert df.select(gap.distance_band(pl.col("d"))).item() == band
+
+
+@pytest.mark.parametrize(
+    ("ytg", "band"),
+    [
+        (1, "1-3"),
+        (3, "1-3"),
+        (4, "4-10"),
+        (10, "4-10"),
+        (11, "11-20"),
+        (20, "11-20"),
+        (21, "21-30"),
+        (30, "21-30"),
+        (31, "31-40"),
+        (90, "81-90"),
+        (91, "91-99"),
+        (99, "91-99"),
+        (0, None),
+        (100, None),
+    ],
+)
+def test_yard_band_red_zone_splits_and_tens(ytg, band):
+    df = pl.DataFrame({"y": [ytg]}, schema={"y": pl.Int64})
+    assert df.select(gap.yard_band(pl.col("y"))).item() == band
+
+
+def test_yard_band_order_covers_every_band():
+    labels = pl.DataFrame({"y": list(range(1, 100))}).select(gap.yard_band(pl.col("y")))
+    assert labels.to_series().unique(maintain_order=True).to_list() == (
+        gap.yard_band_order()
+    )
+
+
+@pytest.mark.parametrize(
+    ("period", "minutes", "seconds", "last_two"),
+    [
+        (2, 2, 0, True),
+        (2, 2, 1, False),
+        (4, 0, 0, True),
+        (4, 1, 59, True),
+        (1, 2, 0, False),
+        (3, 0, 30, False),
+    ],
+)
+def test_last_two_minutes_uses_seconds_left_in_half(period, minutes, seconds, last_two):
+    plays = pl.DataFrame(
+        {
+            "season": [2016],
+            "period": [period],
+            "clock_minutes": [minutes],
+            "clock_seconds": [seconds],
+            "down": [1],
+            "distance": [10],
+            "yards_to_goal": [75],
+        }
+    )
+    assert gap.cfb_states(plays)["last_two_min"].item() is last_two
+
+
+def test_overtime_and_bad_down_are_invalid_states():
+    plays = pl.DataFrame(
+        {
+            "season": [2016, 2016, 2016],
+            "period": [5, 1, 1],
+            "clock_minutes": [0, 10, 10],
+            "clock_seconds": [0, 0, 0],
+            "down": [1, 0, 2],
+            "distance": [10, 10, 10],
+            "yards_to_goal": [25, 75, 75],
+        }
+    )
+    assert gap.cfb_states(plays)["valid_state"].to_list() == [False, False, True]
+
+
+# --- bootstrap ----------------------------------------------------------------
+
+
+def _alternating(n_games: int) -> pl.DataFrame:
+    rows = [{"game_id": i % n_games, "k": "x", "v": 7.0 * (i % 2)} for i in range(400)]
+    return pl.DataFrame(rows)
+
+
+def test_game_bootstrap_is_deterministic_for_a_seed():
+    df = _alternating(40)
+    first = gap.game_bootstrap(df, ["k"], ["v"], n_boot=200, seed=3)
+    again = gap.game_bootstrap(df, ["k"], ["v"], n_boot=200, seed=3)
+    other = gap.game_bootstrap(df, ["k"], ["v"], n_boot=200, seed=4)
+    assert first.equals(again)
+    assert not first.equals(other)
+    assert first.row(0, named=True)["mean"] == pytest.approx(3.5)
+    assert first["n"].item() == 400
+
+
+def test_game_bootstrap_ci_widens_when_plays_concentrate_in_fewer_games():
+    spread = gap.game_bootstrap(_alternating(40), ["k"], ["v"], n_boot=500, seed=0)
+    concentrated = gap.game_bootstrap(_alternating(4), ["k"], ["v"], n_boot=500, seed=0)
+
+    def width(df):
+        row = df.row(0, named=True)
+        return row["ci_hi"] - row["ci_lo"]
+
+    assert concentrated["games"].item() == 4
+    assert width(concentrated) > 2 * width(spread)
+
+
+# --- reweighting --------------------------------------------------------------
+
+
+def _state(distance, ep=None, ytg=75, seconds=1000):
+    row = {
+        "down": 1,
+        "distance": distance,
+        "yards_to_goal": ytg,
+        "half": 1,
+        "half_seconds_left": seconds,
+    }
+    return row if ep is None else {**row, "ep": ep}
+
+
+def test_reweighting_recovers_cfb_mix_mean():
+    # Both distances fall in the 7-10 band. CFB is 3:1 distance 7:10; NFL 1:3.
+    cfb = bucketed([_state(7)] * 3 + [_state(10)])
+    nfl = bucketed([_state(7, 1.0)] + [_state(10, 3.0)] * 3)
+
+    out = gap.reweight_nfl(cfb, nfl).row(0, named=True)
+
+    assert out["nfl_raw_ep"] == pytest.approx(2.5)
+    assert out["nfl_rw_ep"] == pytest.approx(0.75 * 1.0 + 0.25 * 3.0)
+    assert out["cfb_uncovered_share"] == pytest.approx(0.0)
+    assert out["cfb_mean_distance"] == pytest.approx(7.75)
+    assert out["nfl_mean_distance"] == pytest.approx(9.25)
+
+
+def test_reweighting_drops_nfl_only_cells_and_reports_uncovered_cfb_mass():
+    cfb = bucketed([_state(7), _state(8)])  # distance 8 has no NFL plays
+    nfl = bucketed([_state(7, 2.0), _state(9, 100.0)])  # 9 has no CFB plays
+
+    out = gap.reweight_nfl(cfb, nfl).row(0, named=True)
+
+    assert out["nfl_rw_ep"] == pytest.approx(2.0)
+    assert out["cfb_uncovered_share"] == pytest.approx(0.5)
+
+
+# --- empirical EPA ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("td_type", "td_flag"),
+    [("Passing Touchdown", None), ("Rush", True)],  # mapped type; text-attributed
+)
+def test_empirical_epa_handles_possession_change_and_scoring_play(td_type, td_flag):
+    plays = gap.cfb_states(
+        pl.DataFrame(
+            {
+                "game_id": [1, 1, 1],
+                "season": [2016] * 3,
+                "play_seq": [1, 2, 3],
+                "period": [1, 1, 1],
+                "clock_minutes": [10, 9, 8],
+                "clock_seconds": [0, 0, 0],
+                "down": [1, 4, 1],
+                "distance": [10, 5, 10],
+                "yards_to_goal": [75, 70, 15],
+                "offense": ["A", "A", "B"],
+                "play_type": ["Rush", "Punt", td_type],
+                "scoring": [False, False, td_flag],
+                "next_score_points": [-7, -7, 7],
+            }
+        )
+    )
+    ep = plays.select(*gap.BUCKET).with_columns(ep=pl.Series([0.5, 0.2, 4.0]))
+
+    out = gap.empirical_epa(plays, ep).sort("play_seq")
+
+    assert out["empirical_epa"].to_list() == pytest.approx(
+        [0.2 - 0.5, -4.0 - 0.2, 7.0 - 4.0]
+    )
+
+
+def test_empirical_epa_is_minus_ep_at_end_of_half_and_skips_invalid_rows():
+    plays = gap.cfb_states(
+        pl.DataFrame(
+            {
+                "game_id": [1, 1, 1, 1],
+                "season": [2016] * 4,
+                "play_seq": [1, 2, 3, 4],
+                "period": [2, 2, 2, 3],
+                "clock_minutes": [1, 0, 0, 15],
+                "clock_seconds": [0, 30, 0, 0],
+                "down": [1, None, 2, 1],
+                "distance": [10, None, 10, 10],
+                "yards_to_goal": [50, None, 50, 75],
+                "offense": ["A", "A", "A", "B"],
+                "play_type": ["Rush", "Timeout", "Rush", "Rush"],
+                "scoring": [False] * 4,
+                "next_score_points": [0, 0, 0, 0],
+            }
+        )
+    )
+    ep = (
+        plays.filter("valid_state")
+        .select(*gap.BUCKET)
+        .unique()
+        .with_columns(
+            ep=pl.when(pl.col("down") == 1)
+            .then(pl.when(pl.col("half") == 1).then(1.0).otherwise(0.3))
+            .otherwise(0.6)
+        )
+    )
+
+    out = gap.empirical_epa(plays, ep).sort("play_seq")
+
+    assert out["play_seq"].to_list() == [1, 3, 4]
+    assert out["empirical_epa"].to_list() == pytest.approx([0.6 - 1.0, -0.6, -0.3])
+
+
+# --- drift model --------------------------------------------------------------
+
+
+def _labelled(rows):
+    return pl.DataFrame(
+        [{"down": d, "yard_band": y, "next_score_class": c} for d, y, c in rows]
+    )
+
+
+def test_bucket_model_log_loss_and_brier_match_hand_computation():
+    train = _labelled([(1, "21-30", "OFF_TD"), (1, "21-30", "NO_SCORE")])
+    test = _labelled([(1, "21-30", "OFF_TD")])
+    keys = ("down", "yard_band")
+
+    model = gap.fit_bucket_model(train, keys=keys, coarse_keys=("down",))
+    scores = gap.score_bucket_model(model, test, keys=keys, coarse_keys=("down",))
+
+    # Laplace alpha=1 over 7 classes: OFF_TD and NO_SCORE 2/9, others 1/9.
+    assert scores["log_loss"] == pytest.approx(-math.log(2 / 9))
+    assert scores["brier"] == pytest.approx(
+        (2 / 9 - 1) ** 2 + (2 / 9) ** 2 + 5 * (1 / 9) ** 2
+    )
+    assert scores["n"] == 1
+
+
+def test_bucket_model_falls_back_to_coarse_then_global():
+    train = _labelled([(1, "21-30", "OFF_FG")] * 2 + [(2, "4-10", "OFF_TD")])
+    keys = ("down", "yard_band")
+    model = gap.fit_bucket_model(train, keys=keys, coarse_keys=("down",))
+
+    coarse = gap.score_bucket_model(
+        model,
+        _labelled([(1, "91-99", "OFF_FG")]),
+        keys=keys,
+        coarse_keys=("down",),
+    )
+    overall = gap.score_bucket_model(
+        model,
+        _labelled([(3, "91-99", "OFF_FG")]),
+        keys=keys,
+        coarse_keys=("down",),
+    )
+
+    assert coarse["log_loss"] == pytest.approx(-math.log(3 / 9))
+    assert overall["log_loss"] == pytest.approx(-math.log(3 / 10))
+
+
+# --- full run -----------------------------------------------------------------
+
+
+def _run(plays, **kwargs):
+    return gap.run_gap_test(
+        gap.cfb_states(plays),
+        gap.nfl_states(nfl_raw_from(plays)),
+        gap.cfbfastr_states(cfbfastr_raw_from(plays)),
+        n_boot=50,
+        seed=0,
+        **kwargs,
+    )
+
+
+def test_ppa_nulls_are_excluded_not_zero_filled():
+    # No garbage time, so every next state has a bucket EP and EPA is defined.
+    plays = synthetic_plays().with_columns(flag_garbage_time=pl.lit(False))
+    result = _run(plays)
+
+    kept = (
+        gap.cfb_states(plays)
+        .with_columns(reason=gap.drop_reason(False))
+        .filter(
+            (pl.col("reason") == gap.KEPT)
+            & (pl.col("game_class") == FBS)
+            & pl.col("ppa").is_not_null()
+        )
+        .group_by(gap.BUCKET)
+        .agg(pl.len().alias("n_expected"), pl.col("ppa").mean().alias("expected"))
+    )
+    ppa = result.bucket_ep.filter(
+        (pl.col("source") == "cfbd_ppa")
+        & (pl.col("population") == FBS)
+        & (pl.col("era") == gap.POOLED)
+    ).join(kept, on=list(gap.BUCKET))
+
+    assert plays["ppa"].null_count() > 0
+    assert result.coverage["ppa_null"].sum() > 0
+    assert ppa.height == kept.height
+    assert ppa["n"].to_list() == ppa["n_expected"].to_list()
+    assert ppa["mean"].to_list() == pytest.approx(ppa["expected"].to_list())
+
+
+def test_run_reports_filters_eras_populations_and_drift():
+    plays = synthetic_plays().with_columns(game_reconciles=pl.col("game_id") != 201601)
+    result = _run(plays)
+
+    reasons = dict(
+        result.filters.group_by("reason").agg(pl.col("rows").sum()).iter_rows()
+    )
+    assert reasons["game_not_reconciled"] == 16
+    assert reasons["garbage_time"] == 12 - 1
+    assert set(result.gaps["era"]) == {"2015-2019", "2021-2025", gap.POOLED}
+    assert set(result.gaps["population"]) == {FBS, "FBS-FCS"}
+    assert set(result.gaps["comparison"]) == {
+        "cfb_vs_nflfastr",
+        "cfb_vs_cfbd",
+        "cfb_vs_cfbfastr",
+    }
+    assert set(result.bucket_ep["garbage_time"]) == {"excluded", "included"}
+    assert result.coverage["cfbfastr_join_rate"].min() == pytest.approx(1.0)
+    assert result.gaps.filter(pl.col("comparison") == "cfb_vs_cfbfastr")[
+        "method"
+    ].unique().to_list() == ["play_join"]
+    assert result.drift.height == 2 * 3
+
+
+def test_cfbfastr_falls_back_to_own_states_when_play_ids_do_not_join():
+    plays = synthetic_plays()
+    fastr = cfbfastr_raw_from(plays).with_columns(pl.col("id") + 10**9)
+
+    result = gap.run_gap_test(
+        gap.cfb_states(plays),
+        gap.nfl_states(nfl_raw_from(plays)),
+        gap.cfbfastr_states(fastr),
+        n_boot=20,
+    )
+
+    fastr_gaps = result.gaps.filter(pl.col("comparison") == "cfb_vs_cfbfastr")
+    assert fastr_gaps["method"].unique().to_list() == ["own_states"]
+    assert fastr_gaps["other_value"].drop_nulls().to_list() == pytest.approx(
+        [1.5] * fastr_gaps["other_value"].drop_nulls().len()
+    )
+    assert result.coverage["cfbfastr_join_rate"].max() == 0.0
+
+
+def test_ranked_gaps_order_by_abs_delta_times_n():
+    gaps = pl.DataFrame(
+        {
+            "comparison": ["c"] * 3,
+            "population": ["p"] * 3,
+            "era": ["e"] * 3,
+            "delta": [0.5, -2.0, 1.0],
+            "n": [1000, 100, 300],
+        }
+    )
+    ranked = gap.rank_gaps(gaps, min_n=200)
+    assert ranked["delta"].to_list() == [0.5, 1.0, -2.0]
+    assert ranked["low_n"].to_list() == [False, False, True]
+
+
+def test_heatmap_renders_png_bytes():
+    gaps = pl.DataFrame(
+        {
+            "down": [1, 1],
+            "distance_band": ["7-10", "1"],
+            "yard_band": ["21-30", "1-3"],
+            "half": [1, 2],
+            "last_two_min": [False, True],
+            "delta": [0.4, -1.2],
+            "low_n": [False, True],
+        }
+    )
+    png = gap.heatmap_png(gaps, "test")
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
