@@ -73,3 +73,11 @@ Each entry: decision, reason, date.
 ## 2026-12-04 — Gap-test conventions
 - **Decision:** The NFL comparison uses nflverse regular-season plays and reweights them to the CFB mix within cells of (bucket, distance capped at 20, exact yards to goal, 30-second bins of time left). The uncovered CFB share is reported. CI for Δ vs NFL bootstraps CFB by game, with NFL held fixed. CFBD comparison: per-play empirical EPA (bucket-mean EP) minus `ppa`, on non-null `ppa` only, with a paired bootstrap by game. cfbfastR joins on (`game_id`, `id`), falling back to cfbfastR's own states if the join rate is below 0.5.
 - **Reason:** These follow the Phase 0 plan. The NFL comparison may cover only part of each bucket: a one-season probe found 63% of CFB play mass in cells with no NFL plays at 30-second bins. Pooling 10 NFL seasons should reduce that, and `time_bin` is a parameter.
+
+## 2026-12-04 — EP state population excludes non-scrimmage rows
+- **Decision:** CFB EP states use an explicit keep-list: scrimmage plays, punts, field goals and penalties. Kickoffs, timeouts, tries and period markers are excluded and counted under `non_scrimmage`. A type that isn't classified is excluded and counted under `unknown_play_type`. nflverse is limited to rows with a down and a type in {pass, run, punt, field_goal, no_play, qb_kneel, qb_spike}.
+- **Reason:** CFBD logs kickoffs as 1st-and-10 at 65 yards to goal. They made up about 26% of that bucket and pulled CFB EP at 61–70 below the 71–80 band. nflverse kickoffs have no down, so the comparison was asymmetric.
+
+## 2026-12-04 — Phase 0 recommendation
+- **Decision:** Recommend (b): refit the cfbfastR next-score design point-in-time on CFB only. Run the downstream margin test before any new model design. Details are in `docs/research/phase0-findings.md` §5.
+- **Reason:** NFL EP undervalues CFB opponent-territory states by 0.6–1.0. CFBD PPA averages +0.14 per play above empirical EPA, the bias grows across eras, and historical values get revised. cfbfastR's design tracks empirical CFB values to a mean |Δ| of 0.14.
