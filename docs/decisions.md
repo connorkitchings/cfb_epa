@@ -45,3 +45,15 @@ Each entry: decision, reason, date.
 ## 2026-12-04 — Stale template tests
 - **Decision:** Template tests that need uninstalled optional extras (`fastapi`, `pydantic_settings`) skip with `pytest.importorskip`. The two `vibe_coding` logger tests that assert a name and level the template code never sets are marked `xfail(strict=True)`.
 - **Reason:** `make test` now runs all of `tests/`, and the template package itself stays untouched.
+
+## 2026-12-04 — cfbfastR comparison source
+- **Decision:** cfbfastR comparison values come from `sportsdataverse/cfbfastR-cfb-data` (`cfb/pbp/parquet/play_by_play_{YYYY}.parquet`, columns `EP_start`/`EP_end`/`EPA`), cached under `external/cfbfastr/pbp/`.
+- **Reason:** It is the line produced by the current cfbfastR EP model, and it covers all 10 seasons. The legacy `cfbfastR-data` repo stops at 2021. A CFBD-based alternative (`sportsdataverse-data` release `cfbfastR_cfb_pbp`, with `ep_before`) exists and may match CFBD play IDs better. Switching is a change to one constant.
+
+## 2026-12-04 — Canonical schema and module placement
+- **Decision:** The column maps and cross-check logic live in the package (`src/cfb_epa/columns.py`, `src/cfb_epa/crosscheck.py`), and `scripts/phase0/*` are thin CLIs. R2 plays drop `season`/`week`, which the API play payload lacks and which can be recovered from games. API games drop `playoff`, a nested struct that is null for almost every game and whose type varies by season. `season_type` already marks postseason games.
+- **Reason:** The maps can be tested directly, and plays from the two sources get identical schemas by construction.
+
+## 2026-12-04 — R2 `yardline` is all null
+- **Decision:** `yardline` is left out of the 2023 cross-check fields. Field position comes from `yards_to_goal`.
+- **Reason:** `yardline` was null on every R2 play checked (2019 week 3, 2023 week 8, 2025 week 12).
