@@ -57,3 +57,11 @@ Each entry: decision, reason, date.
 ## 2026-12-04 — R2 `yardline` is all null
 - **Decision:** `yardline` is left out of the 2023 cross-check fields. Field position comes from `yards_to_goal`.
 - **Reason:** `yardline` was null on every R2 play checked (2019 week 3, 2023 week 8, 2025 week 12).
+
+## 2026-12-04 — Play order key
+- **Decision:** `play_seq` follows the CFBD play `id` order when every id in the game has the 9-digit ESPN suffix (period, inverted clock, sub-sequence) and no regulation play has an unknown clock. Every other game is ordered by `(drive_number, play_number)`.
+- **Reason:** On the R2 seasons, id order had 69 period decreases and 673 same-period clock increases, against 255 and 1,903 for drive order. `play_number` restarts every drive, so it can't order a whole game. The games that fall back to drive order were 0/79/89/20/18/389 for 2019/2021–2025.
+
+## 2026-12-04 — Scoring events from play type; unmapped scoring plays flagged, not raised
+- **Decision:** Scoring events come from an explicit `play_type` map. Return TDs (kick, punt, interception, fumble, blocked kick) and safeties are credited to the play's defense, because CFBD lists the kicking team as offense. Plays with `scoring == True` and an unmapped type are counted and flagged. Their games fail reconciliation and are excluded from the gap test.
+- **Reason:** A check against the next kickoff's team agreed 95–99% by type. Raising on unmapped plays would block every season: 27–497 rows per season, mostly real TDs typed as Rush, Pass Reception, Punt or Kickoff.
