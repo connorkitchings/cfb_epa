@@ -2,9 +2,13 @@
 Test cases for the API endpoints.
 """
 
-from fastapi.testclient import TestClient
+import pytest
 
-from vibe_coding.api.main import app
+pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from vibe_coding.api.main import app  # noqa: E402
 
 client = TestClient(app)
 

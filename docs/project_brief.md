@@ -1,37 +1,27 @@
 # Project Brief
 
-## Project Name:
-Vibe Coding Data Science Template
+## Project Name
+CFB-native Expected Points (EPA): research first, build only if justified
 
-## Overview:
-The Vibe Coding Data Science Template delivers a production-ready starting point for analytics and machine-learning teams, bundling opinionated tooling, documentation, and automation so projects launch with consistent quality, observability, and reproducibility from day one.
+## Overview
+Public EPA models for college football are either NFL-built or one model fit across all history. That second kind can see the future relative to the plays it scores. This project tests whether those models misprice CFB game states enough to matter. If they do, it builds a CFB-specific, point-in-time-safe EP model, where any model scoring season Y is trained only on seasons before Y.
 
-## Key Objectives:
-- Provide a fully configured repository skeleton aligned with the Vibe Coding System.
-- Enable automated quality gates (linting, testing, security scans) that run locally and in CI.
-- Document workflows, checklists, and decision logs that keep AI + human collaborators aligned.
+## Key Objectives
+- Phase 0: literature review plus an empirical gap test (CFB empirical next-score EP vs nflfastR, CFBD PPA and cfbfastR), ending in a recommendation in `docs/research/phase0-findings.md`.
+- Phases 1–5, only if Phase 0 says build: next-score dataset, EP model with per-season refits, calibration, a downstream margin-prediction test, and a versioned per-play export.
 
-## Target Audience:
-Data science leads and platform teams who need a reusable, automated foundation for new analytics or ML initiatives.
+## Target Audience
+The owner's CFB spread/total betting model (CKsPicks-CFB), which would consume the EP/EPA output read-only.
 
-## Key Features/Deliverables:
-- Ready-to-use repo with Prefect flows, data/model stubs, tests, and CI pipeline.
-- Comprehensive documentation site covering standards, playbooks, and templates.
-- Session logging and governance framework to coordinate human and AI contributors.
+## Constraints
+- Seasons 2015–2019 and 2021–2025. 2020 is skipped everywhere.
+- Headline results use regular-season FBS-vs-FBS games. FBS-vs-FCS games are reported separately.
+- Source data is read-only. Outputs go only to the project's `cfb-epa` R2 bucket.
+- Secrets come from `.env` and are never printed or committed. A missing variable fails loudly.
 
-## Success Metrics:
-- New projects can adopt the template and run all checks within one working day.
-- CI pipeline remains green across template updates and downstream forks.
-- Documentation stays current (≤1 week lag) with changes recorded in changelog and session logs.
+## Success Metrics
+- Phase 0: a reviewed recommendation backed by cited sources and gap estimates with sample sizes and CIs.
+- If built: better out-of-sample margin MAE than CFBD PPA and the success-rate baseline (season-week block bootstrap CIs).
 
-## Timeline (High-Level):
-- **Start Date:** 2025-11-04
-- **Target Completion:** 2026-01-31
-
-## Stakeholders:
-- Connor Kitchings — Project Lead & Maintainer
-- DataOps Working Group — Validates ingestion, schemas, and data quality patterns
-- DevEx Guild — Owns CI automation and tooling upgrades
-
-## Contact:
-Connor Kitchings (GitHub: `connorkitchings`)
+## Stakeholders
+- Connor Kitchings, project owner

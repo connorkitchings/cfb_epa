@@ -1,7 +1,7 @@
 [project]
-name = "vibe-coding-template"
+name = "cfb-epa"
 version = "0.1.0"
-description = "A template for Vibe Coding data science projects."
+description = "CFB-native, point-in-time-safe expected points research."
 authors = [{ name = "Connor Kitchings", email = "connor.kitchings@gmail.com" }]
 requires-python = ">=3.10"
 dependencies = [
@@ -9,6 +9,10 @@ dependencies = [
     "rich>=13.0.0",
     "pyperclip>=1.8.2",
     "requests>=2.31.0",
+    "polars>=2.0.0",
+    "pyarrow>=22",
+    "boto3>=1.44.18",
+    "python-dotenv>=1.1.1",
 ]
 
 [project.optional-dependencies]
@@ -47,6 +51,7 @@ select = ["E", "F", "I", "N", "W"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = [
+    "--cov=cfb_epa",
     "--cov=vibe_coding",
     "--cov-report=term-missing",
     "--cov-report=html:htmlcov",
@@ -55,7 +60,7 @@ addopts = [
 ]
 
 [tool.coverage.run]
-source = ["src/vibe_coding"]
+source = ["src/cfb_epa", "src/vibe_coding"]
 branch = true
 omit = [
     "*/tests/*",
@@ -73,6 +78,10 @@ exclude_lines = [
     "raise NotImplementedError",
     "if __name__ == .__main__.:",
 ]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["cfb_epa*", "vibe_coding*"]
 
 [build-system]
 requires = ["setuptools>=61.0"]
