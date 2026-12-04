@@ -127,6 +127,76 @@ def test_crosscheck_mode_requests_only_2023_weeks(capsys):
     assert [r.week for r in fetch_cfbd.crosscheck_requests([3, 8, 12])] == [3, 8, 12]
 
 
+@pytest.mark.parametrize(
+    ("flag", "requests", "count", "years"),
+    [
+        (
+            "--ppa-refresh",
+            fetch_cfbd.ppa_refresh_requests,
+            102,
+            {2019, 2021, 2022, 2023, 2024, 2025},
+        ),
+        ("--lines", fetch_cfbd.lines_requests, 4, {2015, 2016, 2017, 2018}),
+    ],
+)
+def test_alternative_list_dry_run_counts_without_client_calls(
+    flag, requests, count, years, capsys
+):
+    code, store, client = run(["--dry-run", flag])
+
+    assert code == 0
+    assert client.info_calls == 0 and client.gets == []
+    assert store.frames == {}
+    out = capsys.readouterr().out
+    assert f"{count} request(s) in the list" in out
+    assert f"calls={count} " in out
+    assert {r.year for r in requests()} == years
+
+
+def test_ppa_refresh_requests_match_default_plays_weeks():
+    refresh = fetch_cfbd.ppa_refresh_requests([2019])
+    default = fetch_cfbd.build_requests(only="plays", years=[2015])
+
+    assert [(r.week, r.season_type) for r in refresh] == [
+        (r.week, r.season_type) for r in default
+    ]
+
+
+def test_ppa_refresh_skips_cached_crosscheck_weeks(capsys):
+    cached = [cache_key(r) for r in fetch_cfbd.crosscheck_requests([3, 8, 12])]
+
+    run(["--dry-run", "--ppa-refresh"], store=FakeStore(cached))
+
+    assert "calls=99 " in capsys.readouterr().out
+
+
+def test_lines_requests_are_whole_season_lines():
+    assert {
+        (r.endpoint, r.week, r.season_type) for r in fetch_cfbd.lines_requests()
+    } == {("lines", None, "both")}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--ppa-refresh", "--only", "plays"],
+        ["--ppa-refresh", "--years", "2019"],
+        ["--lines", "--years", "2015"],
+        ["--lines", "--only", "games"],
+        ["--lines", "--ppa-refresh"],
+        ["--ppa-refresh", "--crosscheck-2023"],
+    ],
+)
+def test_alternative_list_combinations_rejected(argv):
+    with pytest.raises(SystemExit):
+        fetch_cfbd.parse_args(["--dry-run", *argv])
+
+
+def test_ppa_refresh_requests_refuse_2020():
+    with pytest.raises(ValueError, match="2020"):
+        fetch_cfbd.ppa_refresh_requests([2019, 2020])
+
+
 def test_dry_run_and_yes_are_mutually_exclusive_and_required():
     with pytest.raises(SystemExit):
         fetch_cfbd.parse_args([])

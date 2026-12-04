@@ -17,6 +17,7 @@ from cfb_epa.plays import (
     flag_stale_period,
     game_class,
     garbage_time,
+    overlay_api_ppa,
     play_type_audit,
 )
 
@@ -279,3 +280,75 @@ def test_play_type_audit_highlights_returns_listed_as_offense():
 
     flagged = audit.filter(pl.col("is_return_type") & ~pl.col("matches_drive_offense"))
     assert flagged.select("play_type", "plays").rows() == [("Punt Return", 1)]
+
+
+# --- API ppa overlay ----------------------------------------------------------
+
+
+def ppa_plays(*pairs: tuple[int, float | None]) -> pl.DataFrame:
+    return make_plays(*({"id": i, "ppa": ppa} for i, ppa in pairs))
+
+
+def test_overlay_joins_api_ppa_by_id_not_row_order():
+    r2 = ppa_plays((1, 0.1), (2, 0.2), (3, 0.3))
+    api = ppa_plays((3, 0.33), (1, 0.1), (2, 0.2))  # shuffled
+
+    plays, _ = overlay_api_ppa(r2, api)
+
+    assert plays["id"].to_list() == [1, 2, 3]
+    assert plays["ppa_api"].to_list() == [0.1, 0.2, 0.33]
+    assert plays["ppa_r2_capture"].to_list() == [0.1, 0.2, 0.3]
+    assert plays["ppa"].to_list() == [0.1, 0.2, 0.3]
+
+
+def test_overlay_null_or_missing_api_ppa_stays_null():
+    r2 = ppa_plays((1, 0.1), (2, 0.2))
+    api = ppa_plays((1, None))  # play 2 absent from the API
+
+    plays, _ = overlay_api_ppa(r2, api)
+
+    assert plays["ppa_api"].to_list() == [None, None]
+
+
+def test_overlay_keeps_row_count_and_order_with_duplicates_on_both_sides():
+    r2 = ppa_plays((2, 0.2), (1, 0.1), (2, 0.2))
+    api = ppa_plays((1, None), (1, 0.15), (2, 0.2), (2, 0.2))
+
+    plays, _ = overlay_api_ppa(r2, api)
+
+    assert plays["id"].to_list() == [2, 1, 2]
+    assert plays["ppa_api"].to_list() == [0.2, 0.15, 0.2]
+
+
+def test_overlay_conflicting_duplicate_api_ppa_raises():
+    with pytest.raises(ValueError, match="conflicting API ppa"):
+        overlay_api_ppa(ppa_plays((1, 0.1)), ppa_plays((1, 0.1), (1, 0.2)))
+
+
+def test_overlay_report_counts_nulls_differences_and_api_only_plays():
+    r2 = ppa_plays((1, 0.1), (2, 0.2), (3, 0.3), (4, None))
+    api = ppa_plays((1, 0.1 + 1e-12), (2, 0.25), (4, 0.4), (8, 0.8), (9, None))
+
+    _, report = overlay_api_ppa(r2, api)
+
+    assert report.to_dicts() == [
+        {
+            "season": 2023,
+            "plays": 4,
+            "ppa_api_null": 1,
+            "ppa_api_ne_r2": 1,
+            "api_plays_not_in_r2": 2,
+        }
+    ]
+
+
+def test_build_passes_ppa_overlay_columns_through():
+    r2 = ppa_plays((1, 0.1), (1, 0.1), (2, 0.2))
+    plays, _ = overlay_api_ppa(r2, ppa_plays((1, 0.5)))
+
+    result = build(plays, make_games({}), pl.DataFrame(schema=DRIVES))
+
+    by_id = result.table.select("id", "ppa", "ppa_api", "ppa_r2_capture").sort("id")
+    assert by_id.rows() == [(1, 0.1, 0.5, 0.1), (2, 0.2, None, 0.2)]
+    dq = result.dq.row(0, named=True)
+    assert (dq["dupes_dropped"], dq["dupe_ids_conflicting"]) == (1, 0)

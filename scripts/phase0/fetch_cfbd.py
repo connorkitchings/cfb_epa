@@ -7,6 +7,12 @@ Default request list:
   - drives and games 2015-2019 and 2021-2025: one season_type="both" call each.
 2020 is never requested.
 
+Alternative lists (each replaces the default one):
+  --crosscheck-2023: 2023 regular-season plays for --weeks.
+  --ppa-refresh: plays for 2019 and 2021-2025 (same weeks as above), used only to
+    overlay CFBD's current ppa on the source-bucket plays.
+  --lines: betting lines 2015-2018, one season_type="both" call each.
+
 --dry-run makes zero CFBD requests: it only checks which cache keys exist in the
 project bucket and compares the uncached count with CFBD_MONTHLY_CALL_LIMIT.
 --yes also checks the live remaining quota (GET /info) before fetching.
@@ -14,6 +20,7 @@ project bucket and compares the uncached count with CFBD_MONTHLY_CALL_LIMIT.
 
 import argparse
 import sys
+from collections.abc import Iterable
 
 from cfb_epa.cfbd import (
     CallBudgetExceeded,
@@ -29,10 +36,28 @@ from cfb_epa.storage import ProjectStore
 EXCLUDED_YEAR = 2020
 PLAY_YEARS = (2015, 2016, 2017, 2018)
 SEASON_YEARS = (2015, 2016, 2017, 2018, 2019, 2021, 2022, 2023, 2024, 2025)
+PPA_REFRESH_YEARS = (2019, 2021, 2022, 2023, 2024, 2025)
+LINES_YEARS = PLAY_YEARS
 REGULAR_WEEKS = range(1, 17)
 POSTSEASON_WEEK = 1
 CROSSCHECK_YEAR = 2023
 CROSSCHECK_WEEKS = (3, 8, 12)
+
+
+def plays_requests(years: Iterable[int]) -> list[Request]:
+    """Plays for regular-season weeks 1-16 and postseason week 1 of each year."""
+    years = list(years)
+    return [
+        *(
+            Request("plays", year, week=week, season_type="regular")
+            for year in years
+            for week in REGULAR_WEEKS
+        ),
+        *(
+            Request("plays", year, week=POSTSEASON_WEEK, season_type="postseason")
+            for year in years
+        ),
+    ]
 
 
 def build_requests(
@@ -40,15 +65,7 @@ def build_requests(
 ) -> list[Request]:
     """The default Phase 0 request list, optionally filtered by endpoint/years."""
     requests = [
-        *(
-            Request("plays", year, week=week, season_type="regular")
-            for year in PLAY_YEARS
-            for week in REGULAR_WEEKS
-        ),
-        *(
-            Request("plays", year, week=POSTSEASON_WEEK, season_type="postseason")
-            for year in PLAY_YEARS
-        ),
+        *plays_requests(PLAY_YEARS),
         *(
             Request(endpoint, year, season_type="both")
             for endpoint in ("drives", "games")
@@ -71,6 +88,19 @@ def crosscheck_requests(weeks: list[int]) -> list[Request]:
     ]
 
 
+def ppa_refresh_requests(years: Iterable[int] = PPA_REFRESH_YEARS) -> list[Request]:
+    """Plays for source-bucket years, fetched only for their current ppa."""
+    years = list(years)
+    if EXCLUDED_YEAR in years:
+        raise ValueError(f"{EXCLUDED_YEAR} is excluded from this project")
+    return plays_requests(years)
+
+
+def lines_requests() -> list[Request]:
+    """Betting lines for the CFBD-cache play years, one whole-season call each."""
+    return [Request("lines", year, season_type="both") for year in LINES_YEARS]
+
+
 def _int_list(raw: str) -> list[int]:
     try:
         return [int(part) for part in raw.split(",")]
@@ -85,10 +115,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     mode.add_argument("--yes", action="store_true", help="fetch uncached requests")
     parser.add_argument("--only", choices=("plays", "drives", "games"))
     parser.add_argument("--years", type=_int_list, help="e.g. 2015,2016")
-    parser.add_argument(
+    request_list = parser.add_mutually_exclusive_group()
+    request_list.add_argument(
         "--crosscheck-2023",
         action="store_true",
         help="request 2023 regular-season plays for --weeks instead of the main list",
+    )
+    request_list.add_argument(
+        "--ppa-refresh",
+        action="store_true",
+        help="request 2019 and 2021-2025 plays (for their current ppa) instead",
+    )
+    request_list.add_argument(
+        "--lines",
+        action="store_true",
+        help="request 2015-2018 betting lines instead of the main list",
     )
     parser.add_argument(
         "--weeks",
@@ -99,8 +140,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.years and EXCLUDED_YEAR in args.years:
         parser.error(f"{EXCLUDED_YEAR} is excluded from this project")
-    if args.crosscheck_2023 and (args.only or args.years):
-        parser.error("--crosscheck-2023 cannot be combined with --only/--years")
+    alternative = next(
+        (
+            flag
+            for flag in ("crosscheck_2023", "ppa_refresh", "lines")
+            if getattr(args, flag)
+        ),
+        None,
+    )
+    if alternative and (args.only or args.years):
+        flag = "--" + alternative.replace("_", "-")
+        parser.error(f"{flag} cannot be combined with --only/--years")
     if any(week not in REGULAR_WEEKS for week in args.weeks):
         parser.error(f"--weeks must be within 1-{REGULAR_WEEKS[-1]}")
     return args
@@ -119,6 +169,10 @@ def main(argv=None, *, settings=None, store=None, client=None) -> int:
 
     if args.crosscheck_2023:
         requests = crosscheck_requests(args.weeks)
+    elif args.ppa_refresh:
+        requests = ppa_refresh_requests()
+    elif args.lines:
+        requests = lines_requests()
     else:
         requests = build_requests(args.only, args.years)
     print(f"{len(requests)} request(s) in the list")

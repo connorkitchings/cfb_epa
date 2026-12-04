@@ -1,14 +1,18 @@
 import polars as pl
 import pytest
 
+from cfb_epa.cfbd import _to_frame
 from cfb_epa.columns import (
     API_DRIVES,
     API_GAMES,
     API_PLAYS,
+    LINES,
     PLAYS,
+    R2_LINES,
     R2_PLAYS,
     MissingColumnError,
     UnmappedColumnError,
+    api_lines_to_canonical,
     to_canonical,
 )
 
@@ -225,3 +229,126 @@ def test_api_games_drop_playoff_and_cast_line_scores():
     assert "playoff" not in out.columns
     assert out["home_line_scores"].to_list() == [[7.0, 7.0, 0.0, 7.0]]
     assert out.schema == API_GAMES.schema
+
+
+def api_line(provider: str, spread, **overrides) -> dict:
+    return {
+        "provider": provider,
+        "spread": spread,
+        "formattedSpread": f"A {spread}",
+        "spreadOpen": -3,
+        "overUnder": 50.5,
+        "overUnderOpen": 51,
+        "homeMoneyline": -150,
+        "awayMoneyline": 130,
+        **overrides,
+    }
+
+
+def api_lines_game(game_id: int, lines: list[dict], **overrides) -> dict:
+    return {
+        "id": game_id,
+        "season": 2016,
+        "seasonType": "regular",
+        "week": 1,
+        "startDate": "2016-09-03T16:00:00.000Z",
+        "homeTeamId": 1,
+        "homeTeam": "A",
+        "homeConference": "X",
+        "homeClassification": "fbs",
+        "homeScore": 21,
+        "awayTeamId": 2,
+        "awayTeam": "B",
+        "awayConference": "Y",
+        "awayClassification": "fbs",
+        "awayScore": 14,
+        "lines": lines,
+        **overrides,
+    }
+
+
+def test_api_lines_unnest_to_one_row_per_game_and_provider():
+    # Mixed int/float spreads, built the way fetch caches a response.
+    raw = _to_frame(
+        [
+            api_lines_game(1, [api_line("P1", -3.5), api_line("P2", -4)]),
+            api_lines_game(2, [api_line("P1", None, spreadOpen=None)]),
+        ]
+    )
+
+    out = api_lines_to_canonical(raw)
+
+    assert out.schema == LINES
+    assert out.rows() == [
+        (1, "P1", -3.5, -3.0),
+        (1, "P2", -4.0, -3.0),
+        (2, "P1", None, None),
+    ]
+
+
+def test_api_lines_integer_spreads_cast_to_float():
+    raw = pl.DataFrame([api_lines_game(1, [api_line("P1", -4)])])
+
+    out = api_lines_to_canonical(raw)
+
+    assert out.schema == LINES
+    assert out["spread"].to_list() == [-4.0]
+
+
+def test_api_lines_game_with_empty_lines_yields_no_rows():
+    raw = pl.DataFrame(
+        [api_lines_game(1, [api_line("P1", -3.5)]), api_lines_game(2, [])]
+    )
+
+    out = api_lines_to_canonical(raw)
+
+    assert out["game_id"].to_list() == [1]
+
+
+def test_api_lines_all_games_without_lines_yield_empty_frame():
+    out = api_lines_to_canonical(pl.DataFrame([api_lines_game(1, [])]))
+
+    assert out.height == 0
+    assert out.schema == LINES
+
+
+def test_api_lines_columnless_frame_yields_empty_frame():
+    out = api_lines_to_canonical(pl.DataFrame())
+
+    assert out.height == 0
+    assert out.schema == LINES
+
+
+def test_api_lines_unknown_top_level_field_raises():
+    raw = pl.DataFrame([api_lines_game(1, [api_line("P1", -3.5)], venue="V")])
+
+    with pytest.raises(UnmappedColumnError, match="venue"):
+        api_lines_to_canonical(raw)
+
+
+def test_api_lines_unknown_top_level_field_without_lines_raises():
+    raw = pl.DataFrame([api_lines_game(1, [], venue="V")])
+
+    with pytest.raises(UnmappedColumnError, match="venue"):
+        api_lines_to_canonical(raw)
+
+
+def test_api_lines_unknown_struct_field_raises():
+    raw = pl.DataFrame([api_lines_game(1, [api_line("P1", -3.5, total=1)])])
+
+    with pytest.raises(UnmappedColumnError, match="lines.total"):
+        api_lines_to_canonical(raw)
+
+
+def test_r2_lines_csv_drops_extra_columns():
+    csv = (
+        "year,season_type,week,game_id,provider,spread,formatted_spread,"
+        "spread_open,over_under,over_under_open,home_moneyline,away_moneyline\n"
+        "2019,regular,1,401,P1,-7,A -7,-6.5,55.5,56,-300,250\n"
+        "2019,regular,1,401,P2,,,,,,,\n"
+    )
+
+    out = to_canonical(pl.read_csv(csv.encode()), R2_LINES)
+
+    assert out.schema == LINES
+    assert out.rows() == [(401, "P1", -7.0, -6.5), (401, "P2", None, None)]

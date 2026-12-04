@@ -4,6 +4,8 @@ Every call is gated: cached requests are skipped, the monthly budget is checked,
 and fetching requires an explicit ``yes=True``. Any error stops the run.
 """
 
+import io
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -13,7 +15,7 @@ import requests
 from cfb_epa.storage import ProjectStore
 
 BASE_URL = "https://api.collegefootballdata.com"
-ENDPOINTS = ("plays", "drives", "games")
+ENDPOINTS = ("plays", "drives", "games", "lines")
 SEASON_TYPES = ("regular", "postseason", "both")
 
 
@@ -111,10 +113,17 @@ def plan_calls(requests: Iterable[Request], store: ProjectStore) -> list[Request
 def _to_frame(rows: list[dict]) -> pl.DataFrame:
     if not rows:
         return pl.DataFrame()
+    parse_errors = (pl.exceptions.PolarsError, TypeError, ValueError)
     try:
         return pl.DataFrame(rows)
-    except (pl.exceptions.PolarsError, TypeError, ValueError):
+    except parse_errors:
+        pass
+    try:
         return pl.from_dicts(rows, infer_schema_length=None)
+    except parse_errors:
+        # Mixed int/float inside nested structs (e.g. /lines spreads) defeats
+        # from_dicts; polars' JSON reader widens to a common supertype instead.
+        return pl.read_json(io.StringIO(json.dumps(rows)))
 
 
 def fetch(

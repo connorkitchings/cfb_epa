@@ -53,6 +53,33 @@ def test_cache_key_without_week_omits_week_segment():
     assert key == "raw/cfbd/games/year=2019/season_type=regular/part.parquet"
 
 
+def test_cache_key_for_season_lines_uses_both_season_type():
+    key = cache_key(Request("lines", 2016, season_type="both"))
+
+    assert key == "raw/cfbd/lines/year=2016/season_type=both/part.parquet"
+
+
+def test_fetch_caches_nested_mixed_int_and_float_values():
+    class LinesClient:
+        def get(self, req):
+            lines = [
+                {"provider": "P1", "spread": -3.5},
+                {"provider": "P2", "spread": 4},
+            ]
+            return [{"id": 1, "lines": lines}, {"id": 2, "lines": []}]
+
+    store = FakeStore()
+    req = Request("lines", 2016, season_type="both")
+
+    fetch([req], store, LinesClient(), yes=True)
+
+    cached = store.frames[cache_key(req)]
+    assert cached["lines"].to_list()[0] == [
+        {"provider": "P1", "spread": -3.5},
+        {"provider": "P2", "spread": 4.0},
+    ]
+
+
 def test_request_invalid_season_type_raises():
     with pytest.raises(ValueError):
         Request("plays", 2023, season_type="spring")

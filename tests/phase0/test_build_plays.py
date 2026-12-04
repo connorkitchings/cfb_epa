@@ -3,13 +3,16 @@ from collections.abc import Mapping
 import polars as pl
 
 from cfb_epa.cfbd import Request, cache_key
-from cfb_epa.columns import API_DRIVES, API_GAMES, DROP, PLAYS, Source
+from cfb_epa.columns import API_DRIVES, API_GAMES, API_PLAYS, DROP, PLAYS, Source
 from scripts.phase0 import build_plays
+from scripts.phase0.fetch_cfbd import ppa_refresh_requests
 from tests.phase0.test_crosscheck_2023 import FakeProject, FakeSource, parquet_bytes
 
 YEAR, GAME = 2019, 401
 GAMES_KEY = cache_key(Request("games", YEAR, season_type="both"))
 DRIVES_KEY = cache_key(Request("drives", YEAR, season_type="both"))
+REFRESH_KEYS = [cache_key(r) for r in ppa_refresh_requests([YEAR])]
+REFRESH_WEEK3_KEY = cache_key(Request("plays", YEAR, week=3))
 
 
 class NoSource:
@@ -61,6 +64,7 @@ def r2_game_file() -> bytes:
             "play_type": play_type,
             "play_text": text,
             "scoring": scoring,
+            "ppa": n / 10,
         }
         for n, (
             play_id,
@@ -113,7 +117,23 @@ def project_with_cache() -> FakeProject:
             },
         ],
     )
-    return FakeProject({GAMES_KEY: games, DRIVES_KEY: drives})
+    return FakeProject({GAMES_KEY: games, DRIVES_KEY: drives, **refresh_frames()})
+
+
+def refresh_frames() -> dict[str, pl.DataFrame]:
+    """--ppa-refresh cache: week 3 rewrites play 2, nulls play 3, lacks play 4
+    and adds a play absent from the source bucket; other weeks are empty."""
+    week3 = api_frame(
+        API_PLAYS,
+        [
+            {"id": espn_id(1, 14, 0), "game_id": GAME, "ppa": None},
+            {"id": espn_id(1, 14, 30), "game_id": GAME, "ppa": 0.25},
+            {"id": espn_id(1, 15, 0), "game_id": GAME, "ppa": 0.1},
+            {"id": 999, "game_id": GAME, "ppa": 0.9},
+        ],
+    )
+    frames = {key: pl.DataFrame() for key in REFRESH_KEYS}
+    return {**frames, REFRESH_WEEK3_KEY: week3}
 
 
 def source_with_game() -> FakeSource:
@@ -132,12 +152,45 @@ def test_missing_cache_keys_exit_nonzero_and_list_them(capsys):
     assert code == 1
     assert DRIVES_KEY in err and GAMES_KEY not in err
     assert cache_key(Request("plays", 2015, week=1)) in err
+    assert all(key in err for key in REFRESH_KEYS)
     assert "fetch_cfbd.py --yes" in err
     assert set(project.frames) == {GAMES_KEY}
 
 
+def test_missing_ppa_refresh_key_blocks_build(capsys):
+    project = project_with_cache()
+    del project.frames[REFRESH_WEEK3_KEY]
+
+    code = build_plays.main(["--years", str(YEAR)], source=NoSource(), project=project)
+
+    assert code == 1
+    assert REFRESH_WEEK3_KEY in capsys.readouterr().err
+    assert build_plays.table_key(YEAR) not in project.frames
+
+
+def test_load_plays_api_years_use_api_ppa_without_r2_capture():
+    api_keys = [cache_key(r) for r in build_plays.build_requests("plays", [2015])]
+    project = project_with_cache()
+    project.frames |= {key: pl.DataFrame() for key in api_keys}
+    project.frames[api_keys[0]] = api_frame(
+        API_PLAYS, [{"id": 1, "game_id": 2, "ppa": 0.7}]
+    )
+
+    plays, overlay = build_plays.load_plays(source_with_game(), project, [2015, YEAR])
+
+    api_year = plays.filter(pl.col("season") == 2015).row(0, named=True)
+    assert (api_year["ppa"], api_year["ppa_api"], api_year["ppa_r2_capture"]) == (
+        0.7,
+        0.7,
+        None,
+    )
+    assert plays.schema["ppa_r2_capture"] == pl.Float64
+    assert overlay["season"].to_list() == [YEAR]
+
+
 def test_dry_run_builds_and_summarizes_without_writing(capsys):
     project = project_with_cache()
+    cached = set(project.frames)
 
     code = build_plays.main(
         ["--years", str(YEAR), "--dry-run"], source=source_with_game(), project=project
@@ -145,8 +198,9 @@ def test_dry_run_builds_and_summarizes_without_writing(capsys):
 
     out = capsys.readouterr().out
     assert code == 0
-    assert set(project.frames) == {GAMES_KEY, DRIVES_KEY}
+    assert set(project.frames) == cached
     assert "| games_reconciled | 1 |" in out
+    assert f"| {YEAR} | 4 | 2 | 1 | 1 |" in out
     assert "agree 2" in out
 
 
@@ -170,3 +224,14 @@ def test_build_writes_season_table_dq_report_and_audit():
     dq = project.frames[build_plays.DQ_KEY].row(0, named=True)
     assert (dq["season"], dq["events"], dq["event_drive_disagreements"]) == (YEAR, 2, 0)
     assert build_plays.AUDIT_KEY in project.frames
+    assert table["ppa"].to_list() == [0.1, 0.2, 0.3, 0.4]
+    assert table["ppa_r2_capture"].to_list() == [0.1, 0.2, 0.3, 0.4]
+    assert table["ppa_api"].to_list() == [0.1, 0.25, None, None]
+    overlay = project.frames[build_plays.PPA_OVERLAY_KEY].row(0, named=True)
+    assert overlay == {
+        "season": YEAR,
+        "plays": 4,
+        "ppa_api_null": 2,
+        "ppa_api_ne_r2": 1,
+        "api_plays_not_in_r2": 1,
+    }

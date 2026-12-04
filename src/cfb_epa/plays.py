@@ -57,6 +57,71 @@ def dedupe_plays(plays: pl.DataFrame) -> tuple[pl.DataFrame, dict[str, int]]:
     }
 
 
+PPA_DIFF_TOLERANCE = 1e-9
+PPA_OVERLAY_REPORT = pl.Schema(
+    {
+        "season": pl.Int64,
+        "plays": pl.Int64,
+        "ppa_api_null": pl.Int64,
+        "ppa_api_ne_r2": pl.Int64,
+        "api_plays_not_in_r2": pl.Int64,
+    }
+)
+
+
+def overlay_api_ppa(
+    r2_plays: pl.DataFrame, api_plays: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Add the CFBD API's current ppa to source-bucket plays, joined on ``id``.
+
+    Both frames need ``id``, ``ppa`` and ``season``. Adds ``ppa_api`` (the API
+    value; null when the play is absent from the API or its API ppa is null,
+    never filled) and ``ppa_r2_capture`` (the source-bucket ``ppa``); ``ppa``
+    itself is unchanged, as are the rows and their order. API rows repeating an
+    ``id`` collapse to its non-null value; differing non-null values raise.
+
+    Returns (plays, report), the report per season of ``r2_plays``: ``plays``
+    (rows), ``ppa_api_null``, ``ppa_api_ne_r2`` (both non-null and differing by
+    more than PPA_DIFF_TOLERANCE, so float round-trips are not counted) and
+    ``api_plays_not_in_r2`` (distinct API ids absent from ``r2_plays``).
+    """
+    values = pl.col("ppa").drop_nulls()
+    api = api_plays.group_by("id").agg(
+        values.first().alias("ppa_api"),
+        values.n_unique().alias("_values"),
+        pl.col("season").first(),
+    )
+    conflicting = api.filter(pl.col("_values") > 1)["id"]
+    if conflicting.len():
+        raise ValueError(
+            f"{conflicting.len()} play id(s) with conflicting API ppa, e.g. "
+            f"{conflicting.sort().head(5).to_list()}"
+        )
+    plays = r2_plays.join(
+        api.select("id", "ppa_api"), on="id", how="left", maintain_order="left"
+    ).with_columns(ppa_r2_capture=pl.col("ppa"))
+    differs = (pl.col("ppa_api") - pl.col("ppa")).abs() > PPA_DIFF_TOLERANCE
+    report = (
+        plays.group_by("season")
+        .agg(
+            pl.len().alias("plays"),
+            pl.col("ppa_api").is_null().sum().alias("ppa_api_null"),
+            differs.fill_null(False).sum().alias("ppa_api_ne_r2"),
+        )
+        .join(
+            api.join(r2_plays, on="id", how="anti")
+            .group_by("season")
+            .len("api_plays_not_in_r2"),
+            on="season",
+            how="left",
+        )
+        .with_columns(pl.col("api_plays_not_in_r2").fill_null(0))
+        .select(pl.col(n).cast(t) for n, t in PPA_OVERLAY_REPORT.items())
+        .sort("season")
+    )
+    return plays, report
+
+
 def add_play_seq(plays: pl.DataFrame) -> pl.DataFrame:
     """Add ``play_seq`` (1-based within game) and ``play_seq_source``."""
     ids, game = pl.col("id").cast(pl.String), pl.col("game_id").cast(pl.String)

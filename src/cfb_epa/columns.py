@@ -1,4 +1,4 @@
-"""Explicit source-to-canonical column maps for plays, drives and games.
+"""Explicit source-to-canonical column maps for plays, drives, games and lines.
 
 Each ``Source`` names a canonical schema (snake_case names, pinned polars dtypes)
 and maps every source column to a canonical name, to ``DROP``, or (for struct
@@ -166,6 +166,16 @@ GAMES = pl.Schema(
     }
 )
 
+LINES = pl.Schema(
+    {
+        "game_id": pl.Int64,
+        "provider": pl.String,
+        "spread": pl.Float64,
+        "spread_open": pl.Float64,
+    }
+)
+"""One row per (game, betting provider)."""
+
 # --- Source maps ---------------------------------------------------------------
 
 R2_PLAYS = Source(
@@ -319,6 +329,61 @@ API_GAMES = Source(
     },
 )
 
+# Source-bucket CSV raw/betting_lines/year=Y/week=W/data.csv, already one row
+# per (game, provider).
+R2_LINES = Source(
+    "R2_LINES",
+    LINES,
+    {
+        "year": DROP,
+        "season_type": DROP,
+        "week": DROP,
+        "game_id": "game_id",
+        "provider": "provider",
+        "spread": "spread",
+        "formatted_spread": DROP,
+        "spread_open": "spread_open",
+        "over_under": DROP,
+        "over_under_open": DROP,
+        "home_moneyline": DROP,
+        "away_moneyline": DROP,
+    },
+)
+
+# CFBD /lines after exploding ``lines``: one row per (game, provider), the
+# provider's line in the ``lines`` struct. Game metadata duplicates API_GAMES.
+API_LINES = Source(
+    "API_LINES",
+    LINES,
+    {
+        "id": "game_id",
+        "season": DROP,
+        "seasonType": DROP,
+        "week": DROP,
+        "startDate": DROP,
+        "homeTeamId": DROP,
+        "homeTeam": DROP,
+        "homeConference": DROP,
+        "homeClassification": DROP,
+        "homeScore": DROP,
+        "awayTeamId": DROP,
+        "awayTeam": DROP,
+        "awayConference": DROP,
+        "awayClassification": DROP,
+        "awayScore": DROP,
+        "lines": {
+            "provider": "provider",
+            "spread": "spread",
+            "formattedSpread": DROP,
+            "spreadOpen": "spread_open",
+            "overUnder": DROP,
+            "overUnderOpen": DROP,
+            "homeMoneyline": DROP,
+            "awayMoneyline": DROP,
+        },
+    },
+)
+
 
 # --- Conversion ----------------------------------------------------------------
 
@@ -376,3 +441,22 @@ def to_canonical(df: pl.DataFrame, source: Source) -> pl.DataFrame:
     return selected.select(
         pl.col(name).cast(dtype, strict=True) for name, dtype in source.schema.items()
     )
+
+
+def api_lines_to_canonical(raw: pl.DataFrame) -> pl.DataFrame:
+    """Cached CFBD /lines response (one row per game) to LINES rows.
+
+    Explodes each game's ``lines`` list to one row per provider, then maps it
+    with API_LINES. Games with an empty ``lines`` list yield no rows.
+    """
+    if "lines" not in raw.columns:
+        return to_canonical(raw, API_LINES)
+    rows = raw.explode("lines").filter(pl.col("lines").is_not_null())
+    if rows.height == 0:
+        # No provider rows, so ``lines`` has no struct dtype to check; the
+        # top-level fields still must be known.
+        unmapped = sorted(set(raw.columns) - set(API_LINES.columns))
+        if unmapped:
+            raise UnmappedColumnError(API_LINES.name, unmapped)
+        return pl.DataFrame(schema=LINES)
+    return to_canonical(rows, API_LINES)
