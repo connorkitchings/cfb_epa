@@ -334,3 +334,172 @@ def test_stop_rule_stops_when_cfbfastr_is_worse():
 
     assert verdict == "STOP"
     assert "success_rate" in line and "ypp" in line
+
+
+# --- totals ----------------------------------------------------------------------
+
+
+def totals_for(plays, fastr, games):
+    population, _ = downstream.build_population(plays, fastr)
+    return downstream.predict_totals(downstream.rating_rows(population, games))
+
+
+def test_week_w_plays_and_scores_never_change_week_w_total_predictions():
+    plays, fastr, games = synthetic()
+    baseline = totals_for(plays, fastr, games)
+    in_week = (pl.col("season") == 2016) & (pl.col("week") == 6)
+    week_ids = plays.filter(in_week)["id"].implode()
+    altered_plays = plays.with_columns(
+        yards_gained=pl.when(in_week).then(99).otherwise("yards_gained"),
+        ppa_api=pl.when(in_week).then(9.0).otherwise("ppa_api"),
+    )
+    altered_fastr = fastr.with_columns(
+        EPA=pl.when(pl.col("id").is_in(week_ids)).then(-9.0).otherwise("EPA")
+    )
+    altered_games = games.with_columns(
+        home_points=pl.when(in_week).then(70).otherwise("home_points"),
+        away_points=pl.when(in_week).then(70).otherwise("away_points"),
+    )
+
+    altered = totals_for(altered_plays, altered_fastr, altered_games)
+
+    before, after = week_rows(baseline, 2016, 6), week_rows(altered, 2016, 6)
+    np.testing.assert_allclose(after["pred"], before["pred"])
+    # The same alteration does reach the following week, so the check has teeth.
+    assert not np.allclose(
+        week_rows(baseline, 2016, 7)["pred"], week_rows(altered, 2016, 7)["pred"]
+    )
+
+
+def test_positive_affine_rescaling_of_a_metric_leaves_total_predictions_unchanged():
+    plays, fastr, games = synthetic()
+    rescaled = plays.with_columns(ppa_api=pl.col("ppa_api") * 7.5 + 3.0)
+
+    before = totals_for(plays, fastr, games).filter(pl.col("source") == "cfbd")
+    after = totals_for(rescaled, fastr, games).filter(pl.col("source") == "cfbd")
+
+    np.testing.assert_allclose(after["pred"], before["pred"], rtol=1e-8, atol=1e-8)
+
+
+def test_burn_in_season_totals_are_never_scored():
+    plays, fastr, games = synthetic()
+
+    totals = totals_for(plays, fastr, games)
+
+    assert not totals.filter(pl.col("season") == 2015)["scored"].any()
+    assert totals.filter(pl.col("season") == 2015)["pred"].is_not_null().any()
+    assert totals.filter(pl.col("season") == 2016)["scored"].all()
+
+
+def test_total_index_is_higher_for_strong_offenses_against_weak_defenses():
+    # A-C move the ball easily and concede easily; D-F do neither.
+    quality = {"A": 1.0, "B": 1.0, "C": 1.0, "D": -1.0, "E": -1.0, "F": -1.0}
+    matchups = [(w, TEAMS[h], TEAMS[a]) for w, h, a in schedule(len(TEAMS), 4)]
+    matchups += [(5, "A", "B"), (5, "D", "E")]
+    high_scoring, low_scoring = len(matchups) - 2, len(matchups) - 1
+    rng = np.random.default_rng(0)
+    games, plays = [], []
+    for game_id, (week, home, away) in enumerate(matchups):
+        games.append(
+            {
+                "id": game_id,
+                "season": 2016,
+                "week": week,
+                "season_type": "regular",
+                "neutral_site": False,
+                "home_team": home,
+                "away_team": away,
+                "home_points": 30,
+                "away_points": 20,
+                "home_classification": "fbs",
+                "away_classification": "fbs",
+            }
+        )
+        for i in range(10 if week < 5 else 0):
+            offense, defense = (home, away) if i % 2 else (away, home)
+            value = quality[offense] + quality[defense] + rng.normal(0, 0.1)
+            plays.append(
+                {
+                    "season": 2016,
+                    "week": week,
+                    "game_id": game_id,
+                    "offense": offense,
+                    "defense": defense,
+                    "home": home,
+                    **dict.fromkeys(SOURCES, value),
+                }
+            )
+
+    rows = downstream.rating_rows(pl.DataFrame(plays), pl.DataFrame(games))
+
+    for source in SOURCES:
+        week5 = rows.filter((pl.col("week") == 5) & (pl.col("source") == source))
+        t = dict(week5.select("game_id", "t").rows())
+        assert t[high_scoring] > 0 > t[low_scoring]
+
+
+def calibration_rows(preds, actuals) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "season": [2016 if i % 2 else 2022 for i in range(len(preds))],
+            "source": "cfbd",
+            "pred": preds,
+            "actual": actuals,
+            "scored": True,
+        }
+    )
+
+
+def test_totals_calibration_reports_slope_and_sds():
+    pred = np.random.default_rng(0).normal(55, 6, 40)
+
+    calibration = downstream.totals_calibration(calibration_rows(pred, 2 * pred + 1))
+
+    pooled = calibration.filter(pl.col("era") == "pooled").row(0, named=True)
+    assert set(calibration["era"]) == {"pooled", "2016-2019", "2021-2025"}
+    assert pooled["n_games"] == 40
+    assert pooled["slope"] == pytest.approx(2.0)
+    assert pooled["sd_actual"] == pytest.approx(2 * pooled["sd_pred"])
+
+
+def test_totals_calibration_slope_is_null_for_a_constant_prediction():
+    calibration = downstream.totals_calibration(
+        calibration_rows([50.0] * 4, [40.0, 50.0, 60.0, 70.0])
+    )
+
+    assert calibration["slope"].is_null().all()
+
+
+def test_mean_total_is_the_walk_forward_mean_of_earlier_game_totals():
+    totals = pl.DataFrame(
+        {
+            "season": [2016] * 6,
+            "week": [5, 5, 5, 5, 6, 6],
+            "game_id": [1, 1, 2, 2, 3, 3],
+            "source": ["cfbd", "ypp"] * 3,
+            "pred": [1.0] * 6,
+            "actual": [40.0, 40.0, 60.0, 60.0, 99.0, 99.0],
+            "scored": [False, False, False, False, True, True],
+        }
+    )
+
+    context = downstream.mean_total_context(totals)
+
+    assert context.select("game_id", "source", "pred", "actual").rows() == [
+        (3, "mean_total", 50.0, 99.0)
+    ]
+
+
+def test_verdict_line_names_totals_and_leaves_margins_line_unlabelled():
+    paired = pl.DataFrame(
+        [
+            paired_row("success_rate", 0.5, 0.2, 0.8),
+            paired_row("ypp", 0.4, 0.1, 0.7),
+        ]
+    )
+
+    _, margins = downstream.stop_rule_verdict(paired)
+    _, totals = downstream.stop_rule_verdict(paired, "totals")
+
+    assert margins.startswith("VERDICT: STOP")
+    assert totals == margins.replace("VERDICT:", "VERDICT (totals):", 1)

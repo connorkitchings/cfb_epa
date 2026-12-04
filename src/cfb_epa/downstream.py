@@ -32,6 +32,14 @@ Pre-registered method (documented once, here):
   95% percentile CI from a bootstrap over (season, week) blocks.
 - **Stop rule.** cfbfastR beats a baseline only if the pooled ΔMAE CI is
   entirely below 0; PASS only if it beats both ``success_rate`` and ``ypp``.
+- **Totals.** Same ratings, games, scoring, bootstrap and stop rule, with total
+  points as the outcome. Index t = (off_home + def_away) + (off_away + def_home)
+  (``def`` > 0 means a worse defense, so higher t means more scoring); predicted
+  total = c x t + d, (c, d) per source by OLS with intercept on the same
+  strictly-earlier history. A walk-forward ``mean_total`` row (mean of earlier
+  known totals) is context only: it is not a source, so it never enters the
+  scored mask, the paired bootstrap or the verdict. Per-play metrics carry no
+  pace information.
 """
 
 from __future__ import annotations
@@ -84,6 +92,12 @@ class DownstreamResult:
     drops: pl.DataFrame
     verdict: str
     verdict_line: str
+    totals_predictions: pl.DataFrame
+    totals_mae: pl.DataFrame
+    totals_paired: pl.DataFrame
+    totals_calibration: pl.DataFrame
+    totals_verdict: str
+    totals_verdict_line: str
 
 
 # --- play population and metrics ---------------------------------------------
@@ -211,7 +225,7 @@ def fit_ratings(
     )
 
 
-# --- walk-forward margins ----------------------------------------------------
+# --- walk-forward margins and totals -----------------------------------------
 
 
 def _prediction_games(games: pl.DataFrame) -> pl.DataFrame:
@@ -226,14 +240,16 @@ def _prediction_games(games: pl.DataFrame) -> pl.DataFrame:
             pl.col("home_classification"), pl.col("away_classification")
         ),
         actual=(pl.col("home_points") - pl.col("away_points")).cast(pl.Float64),
+        total=(pl.col("home_points") + pl.col("away_points")).cast(pl.Float64),
     )
 
 
 def rating_rows(
     population: pl.DataFrame, games: pl.DataFrame, lam: float = RIDGE_LAMBDA
 ) -> pl.DataFrame:
-    """Per prediction week, x = net_home - net_away for each game whose teams
-    both have ratings from that season's earlier weeks (one row per source)."""
+    """Per prediction week, x = net_home - net_away and the total index t for
+    each game whose teams both have ratings from that season's earlier weeks (one
+    row per source), with the actual margin and total."""
     schedule = _prediction_games(games).filter(
         pl.col("game_class").is_in(gap.POPULATIONS)
     )
@@ -248,13 +264,15 @@ def rating_rows(
             train = plays.filter((pl.col("season") == season) & (pl.col("week") < week))
             if train.is_empty():
                 continue
-            net = fit_ratings(team_games(standardise(train)), lam).select(
-                "team", "source", "net"
-            )
+            ratings = fit_ratings(team_games(standardise(train)), lam)
             out.append(
                 season_games.filter(pl.col("week") == week)
-                .join(net, left_on="home_team", right_on="team")
-                .join(net, left_on=["away_team", "source"], right_on=["team", "source"])
+                .join(ratings, left_on="home_team", right_on="team")
+                .join(
+                    ratings,
+                    left_on=["away_team", "source"],
+                    right_on=["team", "source"],
+                )
                 .select(
                     "season",
                     "week",
@@ -264,25 +282,40 @@ def rating_rows(
                     x=pl.col("net") - pl.col("net_right"),
                     home_ind=(~pl.col("neutral_site")).cast(pl.Float64),
                     actual="actual",
+                    t=(pl.col("off") + pl.col("def_right"))
+                    + (pl.col("off_right") + pl.col("def")),
+                    total="total",
                 )
             )
     return pl.concat(out) if out else pl.DataFrame()
 
 
+def _ols(
+    rows: pl.DataFrame, features: tuple[str, ...], target: str, intercept: bool
+) -> list[float]:
+    """OLS coefficients of target on features (then the intercept, if any) over
+    rows with a known target."""
+    usable = rows.filter(pl.col(target).is_not_null())
+    design = usable.select(features).to_numpy()
+    if intercept:
+        design = np.column_stack([design, np.ones(usable.height)])
+    beta, *_ = np.linalg.lstsq(design, usable[target].to_numpy(), rcond=None)
+    return [float(b) for b in beta]
+
+
 def fit_scale(rows: pl.DataFrame) -> tuple[float, float]:
     """(a, b) of actual ~ a x x + b x home_ind by OLS without intercept."""
-    usable = rows.filter(pl.col("actual").is_not_null())
-    (a, b), *_ = np.linalg.lstsq(
-        usable.select("x", "home_ind").to_numpy(),
-        usable["actual"].to_numpy(),
-        rcond=None,
-    )
-    return float(a), float(b)
+    a, b = _ols(rows, ("x", "home_ind"), "actual", intercept=False)
+    return a, b
 
 
-def predict_margins(rows: pl.DataFrame) -> pl.DataFrame:
-    """Add ``pred`` (from (a, b) fit on strictly earlier weeks) and ``scored``."""
-    known = rows.filter(pl.col("actual").is_not_null())
+def _walk_forward(
+    rows: pl.DataFrame, features: tuple[str, ...], target: str, intercept: bool
+) -> pl.DataFrame:
+    """Add ``pred`` per (season, week, source) from an OLS fit on that source's
+    rows with a known target from strictly earlier (season, week), across
+    seasons; null when there is no such row."""
+    known = rows.filter(pl.col(target).is_not_null())
     out = []
     for (season, week, source), current in rows.group_by(
         *_BLOCK, "source", maintain_order=True
@@ -296,22 +329,78 @@ def predict_margins(rows: pl.DataFrame) -> pl.DataFrame:
         )
         pred = pl.lit(None, pl.Float64)
         if not history.is_empty():
-            a, b = fit_scale(history)
-            pred = a * pl.col("x") + b * pl.col("home_ind")
+            beta = _ols(history, features, target, intercept)
+            pred = beta[0] * pl.col(features[0])
+            for coef, feature in zip(
+                beta[1 : len(features)], features[1:], strict=True
+            ):
+                pred = pred + coef * pl.col(feature)
+            if intercept:
+                pred = pred + beta[-1]
         out.append(current.with_columns(pred=pred))
+    return pl.concat(out)
+
+
+def _with_scored(predictions: pl.DataFrame) -> pl.DataFrame:
+    """Add ``scored``: FBS-FBS, outside the burn-in season, actual known and
+    predicted by every one of ``SOURCES``."""
     every_source = (pl.col("pred").is_not_null().sum() == len(SOURCES)).over("game_id")
+    return predictions.with_columns(
+        scored=every_source
+        & (pl.col("game_class") == FBS_FBS)
+        & (pl.col("season") != BURN_IN_SEASON)
+        & pl.col("actual").is_not_null()
+    )
+
+
+def predict_margins(rows: pl.DataFrame) -> pl.DataFrame:
+    """Add ``pred`` (from (a, b) fit on strictly earlier weeks) and ``scored``."""
+    predicted = _walk_forward(rows, ("x", "home_ind"), "actual", intercept=False)
     return (
-        pl.concat(out)
-        .with_columns(
-            scored=every_source
-            & (pl.col("game_class") == FBS_FBS)
-            & (pl.col("season") != BURN_IN_SEASON)
-            & pl.col("actual").is_not_null()
-        )
+        _with_scored(predicted)
         .select(
             *_BLOCK, "game_id", "source", "x", "home_ind", "pred", "actual", "scored"
         )
         .sort(*_BLOCK, "game_id", "source")
+    )
+
+
+def predict_totals(rows: pl.DataFrame) -> pl.DataFrame:
+    """Predicted total c x t + d ((c, d) fit with intercept on strictly earlier
+    weeks) and ``scored``; ``actual`` is the total points."""
+    predicted = _walk_forward(rows, ("t",), "total", intercept=True)
+    return (
+        _with_scored(predicted.drop("actual").rename({"total": "actual"}))
+        .select(*_BLOCK, "game_id", "source", "t", "pred", "actual", "scored")
+        .sort(*_BLOCK, "game_id", "source")
+    )
+
+
+def mean_total_context(predictions: pl.DataFrame) -> pl.DataFrame:
+    """One ``mean_total`` row per scored game of ``predict_totals`` output, with
+    pred = mean known total over games in strictly earlier (season, week)."""
+    games = predictions.unique("game_id").select(*_BLOCK, "game_id", "actual", "scored")
+    earlier_mean = (
+        games.group_by(_BLOCK)
+        .agg(points=pl.col("actual").sum(), n=pl.col("actual").count())
+        .sort(_BLOCK)
+        .select(
+            *_BLOCK,
+            pred=pl.col("points").cum_sum().shift(1) / pl.col("n").cum_sum().shift(1),
+        )
+    )
+    return (
+        games.filter(pl.col("scored"))
+        .join(earlier_mean, on=_BLOCK)
+        .select(
+            *_BLOCK,
+            "game_id",
+            pl.lit("mean_total").alias("source"),
+            "pred",
+            "actual",
+            "scored",
+        )
+        .sort(*_BLOCK, "game_id")
     )
 
 
@@ -331,6 +420,33 @@ def mae_table(predictions: pl.DataFrame) -> pl.DataFrame:
         part.group_by("source")
         .agg(n_games=pl.len(), mae=(pl.col("pred") - pl.col("actual")).abs().mean())
         .select(pl.lit(era).alias("era"), "source", "n_games", "mae")
+        .sort("source")
+        for era, part in _era_slices(scored)
+    )
+
+
+def totals_calibration(predictions: pl.DataFrame) -> pl.DataFrame:
+    """Per source over scored games, pooled and by era: SD of predicted and
+    actual values and the OLS slope of actual on pred (null if pred is
+    constant)."""
+    scored = predictions.filter(pl.col("scored"))
+    var_pred = pl.col("pred").var()
+    return pl.concat(
+        part.group_by("source")
+        .agg(
+            n_games=pl.len(),
+            sd_pred=pl.col("pred").std(),
+            sd_actual=pl.col("actual").std(),
+            slope=pl.when(var_pred > 0).then(pl.cov("pred", "actual") / var_pred),
+        )
+        .select(
+            pl.lit(era).alias("era"),
+            "source",
+            "n_games",
+            "sd_pred",
+            "sd_actual",
+            "slope",
+        )
         .sort("source")
         for era, part in _era_slices(scored)
     )
@@ -389,8 +505,10 @@ def paired_bootstrap(
     return pl.DataFrame(out)
 
 
-def stop_rule_verdict(paired: pl.DataFrame) -> tuple[str, str]:
-    """("PASS" | "STOP", one verdict line) from the pooled cfbfastR rows."""
+def stop_rule_verdict(paired: pl.DataFrame, target: str = "margins") -> tuple[str, str]:
+    """("PASS" | "STOP", one verdict line) from the pooled cfbfastR rows; any
+    target other than margins is named in the line."""
+    label = "VERDICT" if target == "margins" else f"VERDICT ({target})"
     rows = {
         r["baseline"]: r
         for r in paired.filter(
@@ -410,10 +528,10 @@ def stop_rule_verdict(paired: pl.DataFrame) -> tuple[str, str]:
     beaten = [b for b in STOP_RULE_BASELINES if b in rows and rows[b]["ci_hi"] < 0]
     failed = [b for b in STOP_RULE_BASELINES if b not in beaten]
     if not failed:
-        return "PASS", "VERDICT: PASS — cfbfastR beats " + " and ".join(
+        return "PASS", f"{label}: PASS — cfbfastR beats " + " and ".join(
             describe(b) for b in beaten
         )
-    line = "VERDICT: STOP — cfbfastR does not beat " + " or ".join(
+    line = f"{label}: STOP — cfbfastR does not beat " + " or ".join(
         describe(b) for b in failed
     )
     if beaten:
@@ -431,9 +549,25 @@ def run_downstream(
     seed: int = 0,
 ) -> DownstreamResult:
     population, drops = build_population(plays, fastr)
-    predictions = predict_margins(rating_rows(population, games, lam))
+    rows = rating_rows(population, games, lam)
+    predictions = predict_margins(rows)
     paired = paired_bootstrap(predictions, n_boot=n_boot, seed=seed)
     verdict, line = stop_rule_verdict(paired)
+    totals = predict_totals(rows)
+    with_context = pl.concat([totals, mean_total_context(totals)], how="diagonal")
+    totals_paired = paired_bootstrap(totals, n_boot=n_boot, seed=seed)
+    totals_verdict, totals_line = stop_rule_verdict(totals_paired, "totals")
     return DownstreamResult(
-        predictions, mae_table(predictions), paired, drops, verdict, line
+        predictions,
+        mae_table(predictions),
+        paired,
+        drops,
+        verdict,
+        line,
+        totals,
+        mae_table(with_context),
+        totals_paired,
+        totals_calibration(with_context),
+        totals_verdict,
+        totals_line,
     )

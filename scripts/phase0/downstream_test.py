@@ -5,9 +5,11 @@ Reads from the project bucket (never fetches; exits 1 listing any missing key):
   - external/cfbfastr/pbp/play_by_play_YYYY.parquet (scripts/phase0/fetch_external.py)
   - raw/cfbd/games/year=YYYY/season_type=both/part.parquet
     (scripts/phase0/fetch_cfbd.py)
-for 2015-2019 and 2021-2025. Writes (unless --dry-run) predictions, mae and
-paired parquet files plus summary.md under derived/downstream/v0/, and prints the
-summary ending in the pre-registered stop-rule verdict. Method notes are in the
+for 2015-2019 and 2021-2025. Writes (unless --dry-run) margin predictions, mae
+and paired parquet files plus summary.md under derived/downstream/v0/, and the
+totals predictions, mae, paired and calibration parquet files under
+derived/downstream/v0/totals/; prints the summary with the pre-registered
+stop-rule verdict for margins and then for totals. Method notes are in the
 ``cfb_epa.downstream`` module docstring.
 
 Run from the repo root as a module:
@@ -163,6 +165,29 @@ def markdown(result: downstream.DownstreamResult, args: argparse.Namespace) -> s
         *_table(result.paired),
         "",
         result.verdict_line,
+        "",
+        "## Totals",
+        "",
+        "Index t = (off_home + def_away) + (off_away + def_home); predicted total "
+        "= c × t + d, (c, d) per source by walk-forward OLS with intercept on "
+        "strictly earlier weeks. The mean_total row (mean of earlier known totals) "
+        "is context only, outside the paired test and verdict. Per-play metrics "
+        "carry no pace information.",
+        "",
+        "### Total-points MAE",
+        "",
+        *_table(result.totals_mae),
+        "",
+        "### Paired ΔMAE = MAE(source) − MAE(baseline), 95% block-bootstrap CI",
+        "",
+        *_table(result.totals_paired),
+        "",
+        "### Calibration: SD of predicted vs actual totals, slope of actual on "
+        "predicted",
+        "",
+        *_table(result.totals_calibration),
+        "",
+        result.totals_verdict_line,
     ]
     return "\n".join(lines)
 
@@ -204,8 +229,16 @@ def main(argv=None, *, settings=None, project=None) -> int:
         return 0
     for name in ("predictions", "mae", "paired"):
         project.put_parquet(f"{PREFIX}/{name}.parquet", getattr(result, name))
+    for name in ("predictions", "mae", "paired", "calibration"):
+        project.put_parquet(
+            f"{PREFIX}/totals/{name}.parquet", getattr(result, f"totals_{name}")
+        )
     project.put(f"{PREFIX}/summary.md", summary.encode())
-    print(f"\nWrote {PREFIX}/{{predictions,mae,paired}}.parquet and summary.md")
+    print(
+        f"\nWrote {PREFIX}/{{predictions,mae,paired}}.parquet, "
+        f"{PREFIX}/totals/{{predictions,mae,paired,calibration}}.parquet "
+        "and summary.md"
+    )
     return 0
 
 

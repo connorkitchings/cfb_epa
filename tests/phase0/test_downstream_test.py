@@ -8,6 +8,11 @@ from tests.cfb_epa.test_downstream import synthetic
 from tests.phase0.test_build_plays import api_frame
 from tests.phase0.test_gap_test import StubProject
 
+TOTALS_KEYS = {
+    f"derived/downstream/v0/totals/{name}.parquet"
+    for name in ("predictions", "mae", "paired", "calibration")
+}
+
 
 def full_project() -> StubProject:
     plays, fastr, games = synthetic(seasons=downstream_test.YEARS, weeks=6)
@@ -69,13 +74,43 @@ def test_run_writes_tables_and_summary(capsys):
     )
 
     assert code == 0
-    assert set(project.writes) == {
-        f"derived/downstream/v0/{name}"
-        for name in ("predictions.parquet", "mae.parquet", "paired.parquet")
-    } | {"derived/downstream/v0/summary.md"}
+    assert (
+        set(project.writes)
+        == {
+            f"derived/downstream/v0/{name}"
+            for name in ("predictions.parquet", "mae.parquet", "paired.parquet")
+        }
+        | {"derived/downstream/v0/summary.md"}
+        | TOTALS_KEYS
+    )
     summary = project.frames["derived/downstream/v0/summary.md"].decode()
     assert "Ridge λ=5.0" in summary
     assert "VERDICT: " in summary
+
+
+def test_run_writes_totals_tables_and_totals_verdict(capsys):
+    project = full_project()
+
+    code = downstream_test.main(["--bootstrap", "20"], project=project)
+
+    assert code == 0
+    assert TOTALS_KEYS <= set(project.writes)
+    totals_mae = project.frames["derived/downstream/v0/totals/mae.parquet"]
+    assert "mean_total" in totals_mae["source"].to_list()
+    totals_paired = project.frames["derived/downstream/v0/totals/paired.parquet"]
+    assert "mean_total" not in totals_paired["source"].to_list()
+    summary = project.frames["derived/downstream/v0/summary.md"].decode()
+    assert summary.index("VERDICT: ") < summary.index("## Totals")
+    assert "VERDICT (totals): " in summary.split("## Totals")[1]
+
+
+def test_dry_run_prints_totals_verdict(capsys):
+    code = downstream_test.main(
+        ["--dry-run", "--bootstrap", "20"], project=full_project()
+    )
+
+    assert code == 0
+    assert "VERDICT (totals): " in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("flag", ["--bootstrap", "--ridge-lambda"])
