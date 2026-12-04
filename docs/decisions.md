@@ -114,3 +114,7 @@ Each entry: decision, reason, date.
   - **Stop rule (same as margins):** cfbfastR as shipped must beat both success rate and yards per play, each with a pooled paired ΔMAE 95% CI entirely below 0. Otherwise the project closes. No other axis overrides this.
   - **Known limit:** the per-play metrics carry no pace (plays per game). That handicaps every source equally, so the comparison stays paired.
 - **Reason:** ckspicks-cfb also predicts totals, and its totals are the known weak spot (SD of predicted totals around 1.57 points). A total adds both teams' scoring rather than setting one against the other, so EPA could help there even though it didn't help margins. The rule is fixed before any run so the result can't shape it.
+
+## 2026-12-04 — Downstream totals check: outcome, stop holds
+- **Decision:** The Phase 0 stop stands and now covers totals. No totals-specific refit plan.
+- **Reason:** The pre-registered totals rule fired on 4,855 FBS-FBS games. cfbfastR EPA as shipped beats success rate on total-points MAE (ΔMAE −0.228 [−0.322, −0.134]) but not yards per play (−0.047 [−0.124, +0.032]). Yards per play beats success rate by about as much on its own (−0.18 [−0.29, −0.08]). Every source beats a walk-forward mean total by only 0.5–0.7 points, and none models pace. Results are in `docs/research/phase0-findings.md` §4 and `derived/downstream/v0/totals/`.

@@ -4,7 +4,7 @@
 
 Decision log: [`docs/decisions.md`](../decisions.md). Full literature review with every citation: [`phase0-lit-review.md`](phase0-lit-review.md).
 
-**Bottom line. Stop: don't build a Phase 1 EP model.** The pre-registered downstream test (§4) fired its stop rule. cfbfastR EPA as shipped, the best case any point-in-time refit could reach, predicts game margins no better than success rate (ΔMAE −0.02 [−0.20, +0.15] points) or yards per play (−0.02 [−0.17, +0.15]). The stop recommendation is in [`phase0-stop.md`](phase0-stop.md). The state-value findings still hold, and they survive the sensitivity checks:
+**Bottom line. Stop: don't build a Phase 1 EP model.** The pre-registered downstream test (§4) fired its stop rule. cfbfastR EPA as shipped, the best case any point-in-time refit could reach, predicts game margins no better than success rate (ΔMAE −0.02 [−0.20, +0.15] points) or yards per play (−0.02 [−0.17, +0.15]). A second pre-registered check on game totals also stops: cfbfastR beats success rate (−0.23 [−0.32, −0.13]) but not yards per play (−0.05 [−0.12, +0.03]). The stop recommendation is in [`phase0-stop.md`](phase0-stop.md). The state-value findings still hold, and they survive the sensitivity checks:
 - NFL EP does not transfer to CFB. CFB EP is 0.5–1.0 points higher on 1st-and-10 in opponent territory, and the gap holds in close games (|closing spread| ≤ 7). It is not a team-strength artifact.
 - cfbfastR's CFB-trained values are close to the empirical CFB values: mean |Δ| of 0.14 points.
 - CFBD PPA is biased upward by about +0.10 points per play, on one PPA version, in both eras (+0.100 in 2015–2019, +0.109 in 2021–2025). The earlier "the bias grows" finding was a version artifact: the older 2019+ capture undervalued turnovers, which raised its mean by 0.06. CFBD revises historical values after publication.
@@ -197,7 +197,7 @@ At bucket granularity, out-of-era degradation is small: 0.009 log loss (0.7%), a
 - **Team strength and reconciliation:** see "Team strength" above and "Reconciliation sensitivity" in §0.
 - **Figures:** 12 heatmaps (CFB − NFL and CFB − CFBD, by population and era) are in `derived/gap/v0/fig/`.
 
-## §4 Downstream margin test (run)
+## §4 Downstream margin and totals tests (run)
 
 **Question:** does an EP source give team ratings that predict game margins better than plain success rate or yards per play? cfbfastR as shipped is in-sample on these seasons, so it is the upper bound for any point-in-time refit of its design.
 
@@ -229,15 +229,53 @@ Paired ΔMAE (source − baseline), 95% CI:
 
 **Pairing cost:** requiring both EP values drops 0.2–0.3% of eligible plays in 2015–2019, 6.3–6.5% in 2021–2022 (mostly no cfbfastR join) and 1.4–2.5% in 2023–2025.
 
+### Totals check
+
+**Question:** do the same ratings predict game totals (home + away points) better from an EP source? A total adds both teams' scoring together rather than setting one side against the other, so EP could help there even though it doesn't help margins. Totals are also the known weak spot of ckspicks-cfb V5. Pre-registered in `decisions.md` ("Downstream totals check") before the run. Outputs are in `derived/downstream/v0/totals/`.
+
+**Method:** the plays, ratings, games, scored set and bootstrap are the same as for margins. The total index is t = (off_home + def_away) + (off_away + def_home): both offense ratings minus both defense ratings, with defense measured as quality (`def` > 0 is a worse defense). Predicted total = c × t + d, with (c, d) per source fit by OLS with an intercept on earlier weeks only. The stop rule is the same as for margins. A walk-forward mean-total row (the mean of all earlier totals) is shown as context and is outside the rule.
+
+| Source | Total MAE pooled (4,855 games) | 2016–2019 (2,145) | 2021–2025 (2,710) |
+|---|---|---|---|
+| CFBD PPA (`ppa_api`) | 13.58 | 13.94 | 13.29 |
+| cfbfastR EPA (as shipped) | 13.50 | 13.92 | 13.17 |
+| Success rate | 13.73 | 14.12 | 13.41 |
+| Yards per play | 13.54 | 13.91 | 13.26 |
+| Mean total (context only) | 14.20 | 14.78 | 13.75 |
+
+Paired ΔMAE (source − baseline), 95% CI:
+
+| Comparison | Pooled | 2016–2019 | 2021–2025 |
+|---|---|---|---|
+| cfbfastR − success rate | −0.23 [−0.32, −0.13] | −0.21 [−0.36, −0.05] | −0.25 [−0.37, −0.12] |
+| cfbfastR − yards per play | −0.05 [−0.12, +0.03] | +0.01 [−0.11, +0.13] | −0.09 [−0.19, +0.02] |
+| CFBD − success rate | −0.15 [−0.25, −0.05] | −0.18 [−0.36, −0.01] | −0.12 [−0.26, +0.00] |
+| CFBD − yards per play | +0.03 [−0.04, +0.11] | +0.03 [−0.09, +0.15] | +0.03 [−0.06, +0.13] |
+| cfbfastR − CFBD | −0.08 [−0.12, −0.03] | −0.02 [−0.08, +0.05] | −0.12 [−0.18, −0.07] |
+| Yards per play − success rate | −0.18 [−0.29, −0.08] | −0.21 [−0.40, −0.02] | −0.16 [−0.29, −0.03] |
+
+Calibration on scored games (SD of predicted vs actual totals; slope of actual on predicted, OLS with intercept):
+
+| Source | SD predicted (pooled) | SD actual | Slope pooled | Slope 2016–2019 | Slope 2021–2025 |
+|---|---|---|---|---|---|
+| CFBD PPA | 6.25 | 17.92 | 0.87 | 0.95 | 0.76 |
+| cfbfastR EPA | 6.37 | 17.92 | 0.88 | 0.94 | 0.80 |
+| Success rate | 5.42 | 17.92 | 0.85 | 0.93 | 0.74 |
+| Yards per play | 6.57 | 17.92 | 0.85 | 0.94 | 0.75 |
+
+**Verdict: STOP.** cfbfastR beats success rate on totals with a clear margin, but not yards per play, and the rule requires both. Success rate is the weak baseline here: it is the worst source on totals in both eras, and yards per play beats it by about as much as cfbfastR does. Among sources that measure yardage, cfbfastR beats CFBD PPA (ΔMAE −0.08 [−0.12, −0.03]) but is no better than yards per play. Every source beats the mean-total baseline by only 0.5–0.7 points, and predicted totals spread far less than actual totals (SD about 6 points against 18). Slopes are near 1 in 2016–2019 and about 0.75–0.80 in 2021–2025, so recent predictions are slightly too spread out for every source alike.
+
+**Pace limit:** the per-play metrics carry no pace (plays per game), which matters more for totals than for margins. Every source has the same handicap, so the paired comparison is unaffected, but absolute total MAE is worse than a model with pace would reach.
+
 ## §5 Recommendation
 
-**Stop.** Don't build the Phase 1 point-in-time refit. The pre-registered stop rule fired (§4): the refit's ceiling, cfbfastR as shipped, is no better at predicting margins than success rate or yards per play. The reasoning and what would reopen the question are in [`phase0-stop.md`](phase0-stop.md).
+**Stop.** Don't build the Phase 1 point-in-time refit. The pre-registered stop rule fired (§4): the refit's ceiling, cfbfastR as shipped, is no better at predicting margins than success rate or yards per play. The pre-registered totals check stops too: cfbfastR beats success rate on totals but not yards per play. The reasoning and what would reopen the question are in [`phase0-stop.md`](phase0-stop.md).
 
 What Phase 0 still establishes, for any future use of CFB state values:
 1. **NFL EP is ruled out.** It undervalues CFB opponent-territory states by 0.5–1.0 points with tight CIs, in both eras and in close games.
 2. **CFBD PPA is biased by about +0.10 per play and is not a fixed record.** The bias is roughly constant across eras on one version, but values are rewritten after publication (17,224 turnover plays since the R2 capture). Any PPA used must be captured and stored at the time of use.
 3. **cfbfastR as shipped is the closest public match to empirical CFB state values** (mean |Δ| 0.14). It is in-sample, so not point-in-time. That is acceptable for descriptive work and doesn't matter for margin ratings.
-4. **For team ratings, use success rate or yards per play.** They are as accurate here, need no model and can't be revised.
+4. **For team ratings, use success rate or yards per play; for totals, prefer yards per play.** They are as accurate here, need no model and can't be revised. On totals, yards per play matches cfbfastR and beats success rate by 0.18 [0.08, 0.29] points.
 
 The earlier recommendation, (b) refit the cfbfastR design point-in-time, is withdrawn. It was conditional on §4, and §4 says the refit can't pay off for ratings.
 
