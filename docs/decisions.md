@@ -81,3 +81,27 @@ Each entry: decision, reason, date.
 ## 2026-12-04 — Phase 0 recommendation
 - **Decision:** Recommend (b): refit the cfbfastR next-score design point-in-time on CFB only. Run the downstream margin test before any new model design. Details are in `docs/research/phase0-findings.md` §5.
 - **Reason:** NFL EP undervalues CFB opponent-territory states by 0.6–1.0. CFBD PPA averages +0.14 per play above empirical EPA, the bias grows across eras, and historical values get revised. cfbfastR's design tracks empirical CFB values to a mean |Δ| of 0.14.
+
+## 2026-12-04 — Closing-spread sources
+- **Decision:** Closing spreads for 2019 and 2021–2025 come from the source bucket (`raw/betting_lines/year=Y/week=W/data.csv`, read-only). Spreads for 2015–2018 come from CFBD `/lines`: one `seasonType=both` call per season, cached at `raw/cfbd/lines/year=Y/season_type=both/part.parquet`. A game's closing spread is the median `spread` across providers. Only `|spread|` is used, so the home/away sign convention doesn't matter.
+- **Reason:** The source bucket has no lines before 2019. Four API calls fill the gap. The median is robust to one stale provider.
+
+## 2026-12-04 — PPA overlay (one PPA version across seasons)
+- **Decision:** Plays for 2019 and 2021–2025 are re-fetched from CFBD `/plays` (regular weeks 1–16 plus postseason week 1, 102 requests) only to overlay `ppa`. The source bucket stays the play source. The play table gets `ppa_api`, the current API value for all 10 seasons (equal to `ppa` for 2015–2018), joined by play `id`. It also gets `ppa_r2_capture`, the earlier captured value (null for 2015–2018). Plays missing from the API get a null `ppa_api`, never 0. The CFBD comparison in the gap test and the downstream test use `ppa_api`.
+- **Reason:** The old era comparison set 2015–2018 values from today's API against 2019+ values from an older capture. CFBD has rewritten turnover `ppa` since, so the "bias grows" claim mixed a real era effect with a version effect.
+
+## 2026-12-04 — Downstream margin test: pre-registered stop rule
+- **Decision:** cfbfastR EPA as shipped "beats" a baseline only if the pooled paired margin-MAE difference (cfbfastR − baseline) has a 95% (season, week) block-bootstrap CI entirely below 0. It must beat both success rate and yards per play. Otherwise the findings recommend stopping, and no refit plan is written. No other axis can override this. (Option (a), using an existing model as-is, is noted only if PPA or cfbfastR still beat the baselines elsewhere.)
+- **Reason:** cfbfastR as shipped was trained on these seasons, so it is the best case a point-in-time refit can reach. If even that can't beat plain efficiency metrics at predicting margins, a refit has nothing to gain for ratings.
+
+## 2026-12-04 — Downstream rating method
+- **Decision:** Each source's per-play metric is z-scored using only plays before the prediction week. Ratings are ridge-regularised offense, defense and home-field effects on team-game means. All sources share one fixed λ (2.0, chosen before any results), the same plays (scrimmage rush/pass plays with non-null `ppa_api` and cfbfastR `EPA`, garbage time excluded, all games regardless of reconciliation) and the same games. Margin scale (a, b) is fit walk-forward on earlier weeks only. 2015 is burn-in and is never scored. Scoring covers regular-season FBS-FBS games, 2016–2019 and 2021–2025.
+- **Reason:** Per-source standardisation with a shared λ makes the comparison paired and scale-free. Fixing λ in advance avoids tuning on the scored seasons. None of these metrics uses next-score labels, so reconciliation doesn't matter here.
+
+## 2026-12-04 — Reconciliation sensitivity
+- **Decision:** The gap test's headline overview and 1st-and-10 tables are re-run with non-reconciling games included (`--include-nonreconciling`) and reported next to the default. Excluded and kept games are profiled by season, game class, conference, total points and |closing spread|. The default stays: non-reconciling games are excluded.
+- **Reason:** 7–16% of games per season fail reconciliation. If that loss isn't random, the default results could be biased. The sensitivity run shows whether that matters.
+
+## 2026-12-04 — Phase 0 outcome: stop, no Phase 1 refit
+- **Decision:** Don't build the Phase 1 point-in-time refit of the cfbfastR EP design. This supersedes the earlier "Phase 0 recommendation" entry (option (b)). For team ratings, use success rate or yards per play. Details are in `docs/research/phase0-stop.md`.
+- **Reason:** The pre-registered downstream stop rule fired. cfbfastR EPA as shipped (in-sample, so the best case for a refit) didn't beat success rate (ΔMAE −0.020 [−0.198, +0.150]) or yards per play (−0.017 [−0.174, +0.151]) on 4,855 FBS-FBS games. On one PPA version, CFBD PPA bias is about +0.10 per play in both eras; the earlier "bias grows" finding was a PPA-version artifact.
