@@ -1,6 +1,6 @@
 # Phase 0 findings: CFB-native EPA
 
-**Status (2026-12-04): complete, awaiting owner review.** All numbers below come from runs recorded in `cfb-epa` under `derived/`: the play table (`derived/plays/v0/`), the gap test (`derived/gap/v0/`), the gap-test sensitivity checks (`derived/gap/v0/sensitivity/`), the downstream margin test (`derived/downstream/v0/`) and the cross-check (`derived/qa/`).
+**Status: accepted (2026-12-04).** All numbers below come from runs recorded in `cfb-epa` under `derived/`: the play table (`derived/plays/v0/`), the gap test (`derived/gap/v0/`), the gap-test sensitivity checks (`derived/gap/v0/sensitivity/`), the downstream margin and totals tests (`derived/downstream/v0/`, totals under `totals/`) and the cross-check (`derived/qa/`).
 
 Decision log: [`docs/decisions.md`](../decisions.md). Full literature review with every citation: [`phase0-lit-review.md`](phase0-lit-review.md).
 

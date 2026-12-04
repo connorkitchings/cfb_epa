@@ -1,6 +1,6 @@
 # Phase 0 stop recommendation: no Phase 1 refit
 
-**Status (2026-12-04): awaiting owner review.** This replaces `phase1-plan.md`. The pre-registered stop rule in [`docs/decisions.md`](../decisions.md) ("Downstream margin test: pre-registered stop rule") fired, so no refit plan is written. Full results are in [`phase0-findings.md`](phase0-findings.md) §4. Outputs are in `cfb-epa` under `derived/downstream/v0/`.
+**Status: accepted (2026-12-04).** This replaces `phase1-plan.md`. The pre-registered stop rule in [`docs/decisions.md`](../decisions.md) ("Downstream margin test: pre-registered stop rule") fired, and so did the totals rule ("Downstream totals check: pre-registered stop rule"), so no refit plan is written. Full results are in [`phase0-findings.md`](phase0-findings.md) §4. Outputs are in `cfb-epa` under `derived/downstream/v0/`.
 
 ## The rule and the result
 The rule was fixed before the run. cfbfastR EPA as shipped had to beat **both** success rate and yards per play: the pooled paired margin-MAE difference needed a 95% (season, week) block-bootstrap CI entirely below 0. cfbfastR as shipped was trained on these same seasons, so it is the best case any point-in-time refit of its design could reach.
